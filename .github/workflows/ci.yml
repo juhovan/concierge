@@ -4,6 +4,9 @@ on:
   pull_request:
   push:
     branches: [main]
+  # release.yml calls this before publishing: a tag on a red commit must not
+  # ship. Called workflows run under the caller's permissions.
+  workflow_call:
 
 permissions:
   contents: read

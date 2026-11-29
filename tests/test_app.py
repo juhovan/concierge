@@ -271,6 +271,27 @@ def test_models_advertises_aliases_next_to_raw_ids(rig):
     run(scenario())
 
 
+def test_models_lists_raw_id_and_its_alias_exactly_once(rig):
+    async def scenario():
+        r = rig()
+        # `architect` targets abyss/fake-model: the listing carries the raw id
+        # once (owned_by the backend) and the alias once (owned_by concierge),
+        # never a second raw-looking copy of the alias target.
+        await r.start(config_overrides=dict(ALIAS_CONFIG))
+        try:
+            await r.client.get("/v1/models", headers=r.headers())
+            r.router.app["models"]._at = float("-inf")  # force a fresh merge
+            response = await r.client.get("/v1/models", headers=r.headers())
+            ids = [m["id"] for m in (await response.json())["data"]]
+            assert ids.count("abyss/fake-model") == 1
+            assert ids.count("architect") == 1
+            assert len(ids) == len(set(ids))
+        finally:
+            await r.close()
+
+    run(scenario())
+
+
 def test_unknown_alias_is_404_listing_available_names(rig):
     async def scenario():
         r = rig()

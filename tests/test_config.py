@@ -79,6 +79,7 @@ def test_bare_name_is_free_only_while_there_are_no_aliases():
     ({"architect": "nosuch/model"}, "unknown backend"),
     ({"architect": "vllm/"}, "empty model"),
     ({"": "vllm/model"}, "alias without a name"),
+    ({"abyss/fake-model": "abyss/fake-model"}, "must not contain '/'"),
 ])
 def test_rejects_bad_aliases(aliases, message):
     with pytest.raises(ConfigError, match=message):

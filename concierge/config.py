@@ -156,6 +156,10 @@ def _aliases(raw_value: object, backends: dict[str, Backend]) -> dict[str, str]:
     for name, target in raw_value.items():
         if not isinstance(name, str) or not name:
             raise ConfigError(f"alias without a name: {name!r}")
+        if "/" in name:
+            # An exact alias hit wins over raw routing, so a slash alias would
+            # shadow a real `<backend>/<model>` id and list it twice.
+            raise ConfigError(f"alias {name!r}: an alias name must not contain '/'")
         if not isinstance(target, str) or "/" not in target:
             raise ConfigError(f"alias {name}: target must be '<backend>/<model>', got {target!r}")
         prefix, rest = target.split("/", 1)

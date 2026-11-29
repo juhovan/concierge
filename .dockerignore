@@ -1,6 +1,7 @@
 .git
 .github
 .pytest_cache
+.venv/
 __pycache__
 *.pyc
 *.egg-info

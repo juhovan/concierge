@@ -1,6 +1,9 @@
 # concierge runtime config. The file carries API keys: keep it out of git
-# (mode 0600; `.dockerignore` excludes config.yml so it can never bake into
-# the image). Mount it read-only at /app/config.yml.
+# (`.dockerignore` excludes config.yml so it can never bake into the image).
+# Mode 0600, OWNED BY 65534:65534 (`chown 65534:65534 config.yml`) — the
+# container runs as that uid and a root-owned file means PermissionError at
+# startup. The ansible role must render it owned 65534:65534 as well. Mount
+# it read-only at /app/config.yml.
 
 listen: 0.0.0.0
 port: 8080
