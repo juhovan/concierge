@@ -1,0 +1,213 @@
+"""Configuration model and loader for concierge.
+
+The runtime file is a plain YAML the operator supplies (see
+`config.example.yml`); this module only validates it.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+
+import yaml
+
+CANCEL_NONE = "none"
+CANCEL_STRATA = "strata_cancel"
+CANCELS = (CANCEL_NONE, CANCEL_STRATA)
+
+
+class ConfigError(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class Backend:
+    name: str
+    base_url: str
+    api_key: str | None
+    host_header: str | None
+    limit: int
+    cancel: str
+    resume: bool
+    completions: bool
+    connect_timeout: float
+    read_timeout: float
+    preempt: bool
+    heartbeat_seconds: float
+
+    @property
+    def can_cancel(self) -> bool:
+        return self.cancel == CANCEL_STRATA
+
+    def url(self, suffix: str) -> str:
+        return self.base_url.rstrip("/") + suffix
+
+
+@dataclass(frozen=True)
+class Config:
+    listen: str
+    port: int
+    default_backend: str
+    chat_api_key: str
+    bg_api_key: str
+    models_cache_seconds: float
+    backends: dict[str, Backend]
+    aliases: dict[str, str]
+
+    def backend_for(self, model: str) -> tuple[Backend, str]:
+        """`<backend>/<model>` routes to that backend; anything else uses the default.
+
+        A slash whose prefix is not a configured backend name is left alone: real
+        model ids (Qwen/Qwen3, unsloth/...) contain slashes too.
+        """
+        if "/" in model:
+            prefix, rest = model.split("/", 1)
+            if prefix in self.backends:
+                return self.backends[prefix], rest
+        return self.backends[self.default_backend], model
+
+    def resolve_model(self, model: str) -> tuple[Backend, str] | None:
+        """Route `model`, honouring `aliases` first.
+
+        Returns `(backend, upstream_model)`, or None when the name must be
+        rejected as an unknown alias: an exact alias hit always resolves; a
+        bare id (no slash) is the alias namespace once `aliases` is
+        configured, so an unknown one is rejected instead of silently landing
+        on `default_backend`. Everything else follows `backend_for`.
+
+        Whether the alias target's model is currently offered by the backend's
+        `/v1/models` is not checked: the request is routed and the engine
+        answers for an absent model.
+        """
+        target = self.aliases.get(model)
+        if target is not None:
+            prefix, rest = target.split("/", 1)
+            return self.backends[prefix], rest
+        if "/" not in model and self.aliases:
+            return None
+        return self.backend_for(model)
+
+    def alias_names(self) -> str:
+        """Available alias ids, for error messages."""
+        return ", ".join(sorted(self.aliases)) or "(none)"
+
+
+def _number(raw: dict, key: str, default: float, minimum: float = 0) -> float:
+    value = raw.get(key, default)
+    try:
+        value = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ConfigError(f"{key} must be a number, got {value!r}") from exc
+    if value < minimum:
+        raise ConfigError(f"{key} must be >= {minimum}, got {value}")
+    return value
+
+
+def _backend(raw: dict, defaults: dict) -> Backend:
+    name = raw.get("name")
+    if not isinstance(name, str) or not name:
+        raise ConfigError(f"backend without a name: {raw!r}")
+    base_url = raw.get("base_url")
+    if not isinstance(base_url, str) or not base_url.startswith(("http://", "https://")):
+        raise ConfigError(f"backend {name}: base_url must be an http(s) URL")
+    cancel = raw.get("cancel", CANCEL_NONE)
+    if cancel not in CANCELS:
+        raise ConfigError(f"backend {name}: cancel must be one of {CANCELS}")
+    resume = bool(raw.get("resume", cancel == CANCEL_STRATA))
+    if resume and cancel != CANCEL_STRATA:
+        raise ConfigError(f"backend {name}: resume needs cancel: {CANCEL_STRATA}")
+    api_key = raw.get("api_key")
+    if api_key is not None and not isinstance(api_key, str):
+        raise ConfigError(f"backend {name}: api_key must be a string or null")
+    host_header = raw.get("host_header")
+    if host_header is not None and (not isinstance(host_header, str) or not host_header):
+        raise ConfigError(f"backend {name}: host_header must be a non-empty string or null")
+    limit = int(raw.get("limit", 1))
+    if limit < 1:
+        raise ConfigError(f"backend {name}: limit must be >= 1")
+    return Backend(
+        name=name,
+        base_url=base_url,
+        api_key=api_key or None,
+        host_header=host_header,
+        limit=limit,
+        cancel=cancel,
+        resume=resume,
+        completions=bool(raw.get("completions", False)),
+        connect_timeout=_number(raw, "connect_timeout", defaults["connect_timeout"], 0.1),
+        read_timeout=_number(raw, "read_timeout", defaults["read_timeout"], 1),
+        preempt=bool(raw.get("preempt", cancel == CANCEL_STRATA and resume)),
+        heartbeat_seconds=_number(raw, "heartbeat_seconds", defaults["heartbeat_seconds"], 1),
+    )
+
+
+def _aliases(raw_value: object, backends: dict[str, Backend]) -> dict[str, str]:
+    """Validate `aliases:` — every target must be `<configured backend>/<model>`.
+
+    The backend part is checkable here and a wrong one cannot be routed at
+    all, so it fails at load. Whether the *model* exists on the engine is a
+    runtime question and deliberately not checked (see `resolve_model`).
+    """
+    if raw_value is None:
+        return {}
+    if not isinstance(raw_value, dict):
+        raise ConfigError("aliases must be a mapping of alias -> <backend>/<model>")
+    aliases: dict[str, str] = {}
+    for name, target in raw_value.items():
+        if not isinstance(name, str) or not name:
+            raise ConfigError(f"alias without a name: {name!r}")
+        if not isinstance(target, str) or "/" not in target:
+            raise ConfigError(f"alias {name}: target must be '<backend>/<model>', got {target!r}")
+        prefix, rest = target.split("/", 1)
+        if prefix not in backends:
+            raise ConfigError(f"alias {name}: target {target!r} references unknown backend {prefix!r}")
+        if not rest:
+            raise ConfigError(f"alias {name}: target {target!r} has an empty model")
+        aliases[name] = target
+    return aliases
+
+
+def parse_config(raw: dict) -> Config:
+    if not isinstance(raw, dict):
+        raise ConfigError("configuration must be a mapping")
+    chat_api_key = raw.get("chat_api_key")
+    if not isinstance(chat_api_key, str) or not chat_api_key:
+        raise ConfigError("chat_api_key must be a non-empty string")
+    bg_api_key = raw.get("bg_api_key", chat_api_key)
+    if not isinstance(bg_api_key, str) or not bg_api_key:
+        raise ConfigError("bg_api_key must be a non-empty string")
+    defaults = {
+        "connect_timeout": _number(raw, "connect_timeout", 10),
+        "read_timeout": _number(raw, "read_timeout", 1800),
+        "heartbeat_seconds": _number(raw, "heartbeat_seconds", 10),
+    }
+    backends = {}
+    for item in raw.get("backends") or []:
+        backend = _backend(item, defaults)
+        if backend.name in backends:
+            raise ConfigError(f"duplicate backend {backend.name}")
+        backends[backend.name] = backend
+    if not backends:
+        raise ConfigError("at least one backend is required")
+    aliases = _aliases(raw.get("aliases"), backends)
+    default_backend = raw.get("default_backend") or next(iter(backends))
+    if default_backend not in backends:
+        raise ConfigError(f"default_backend {default_backend!r} is not a configured backend")
+    port = int(raw.get("port", 8080))
+    if not 0 < port < 65536:
+        raise ConfigError(f"port out of range: {port}")
+    return Config(
+        listen=str(raw.get("listen", "0.0.0.0")),
+        port=port,
+        default_backend=default_backend,
+        chat_api_key=chat_api_key,
+        bg_api_key=bg_api_key,
+        models_cache_seconds=_number(raw, "models_cache_seconds", 60, 0),
+        backends=backends,
+        aliases=aliases,
+    )
+
+
+def load_config(path: str | Path) -> Config:
+    with open(path, "r", encoding="utf-8") as handle:
+        return parse_config(yaml.safe_load(handle))

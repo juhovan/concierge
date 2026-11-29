@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools==84.2.1"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "concierge"
+description = "OpenAI-compatible front door: stable model aliases plus chat priority over background work on slow local LLM engines."
+readme = "README.md"
+requires-python = ">=3.13"
+dynamic = ["version"]
+dependencies = [
+    "aiohttp==3.14.5",
+    "PyYAML==6.0.4",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest==9.2.0",
+]
+
+[tool.setuptools]
+packages = ["concierge"]
+
+[tool.setuptools.dynamic]
+version = {attr = "concierge.__version__"}
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

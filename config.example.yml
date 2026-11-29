@@ -1,0 +1,50 @@
+# concierge runtime config. The file carries API keys: keep it out of git
+# (mode 0600; `.dockerignore` excludes config.yml so it can never bake into
+# the image). Mount it read-only at /app/config.yml.
+
+listen: 0.0.0.0
+port: 8080
+
+# Bearer tokens the router validates in constant time. `bg_api_key` defaults
+# to `chat_api_key`; a distinct value makes the background lane reachable only
+# where `/bg/...` (or `X-Priority: background`) can be called directly.
+chat_api_key: "change-me"
+# bg_api_key: "change-me-too"
+
+# Where `/v1/models` discovery results are cached, in seconds.
+models_cache_seconds: 60
+
+# Stable client-facing names. Repointing an alias changes nothing in clients.
+# Every target is `<backend>/<model>`; the backend part is validated at load,
+# the model part is NOT checked against the engine — a stale target still
+# routes and the engine answers for the absent model.
+#
+# With `aliases` present, a bare unknown model name is a 404 (the bare
+# namespace belongs to the aliases); `<backend>/<model>` ids and ids with
+# embedded slashes (Qwen/Qwen3-32B) keep routing as before.
+aliases:
+  architect: strata/qwen3.8-flash-next
+  grunt: abyss/claude-haiku
+
+# Bare model ids without a backend prefix go here (only reachable while no
+# alias claims the bare name; see the note above).
+default_backend: abyss
+
+backends:
+  - name: abyss
+    base_url: http://abyss:8082/v1   # /models, /chat/completions, /completions,
+                                     # /strata/cancel are appended
+    limit: 1                         # concurrent upstream requests
+    cancel: strata_cancel            # none | strata_cancel
+    resume: true                     # re-send after preemption (needs strata_cancel)
+    preempt: true                    # false keeps background jobs running
+    completions: false               # serve legacy /v1/completions for this backend
+    # api_key: null                  # sent upstream as Authorization: Bearer …
+    # connect_timeout: 10
+    # read_timeout: 1800
+    # heartbeat_seconds: 10
+  - name: strata
+    base_url: http://strata:8080/v1
+    host_header: vllm.24-7.fi        # key-less Strata answers only known Host names
+    limit: 2
+    cancel: none

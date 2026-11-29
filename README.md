@@ -1,0 +1,197 @@
+# concierge
+
+An OpenAI-compatible front door in front of several local LLM engines. Two
+jobs:
+
+1. **Stable model aliases** — clients ask for a generic name like
+   `architect`; repointing that alias to another backend/model in the config
+   changes nothing in the clients.
+2. **Interactive-chat priority** — on slow single-slot local models,
+   interactive chat gets the slot; queued background work can be preempted
+   (engine cancel endpoint) and resumed later, spliced into one continuous
+   client stream.
+
+The app is aiohttp, single-file-per-concern, no database. Endpoints:
+
+| Lane | Path | Selection |
+|---|---|---|
+| chat | `POST /v1/chat/completions` | `X-Priority` absent or anything but `background` |
+| background | `POST /bg/v1/chat/completions` | `/bg/` prefix, or `X-Priority: background` on the normal path |
+
+Both lanes share `GET /v1/models` (and `/bg/v1/models`),
+`POST /v1/completions` (only on backends that set `completions: true`) and
+`GET /healthz` (open, no auth).
+
+## Model aliases
+
+```yaml
+aliases:
+  architect: strata/qwen3.8-flash-next
+  grunt: abyss/claude-haiku
+```
+
+- An alias target is `<backend>/<model>`. The backend part is validated at
+  config load (it can never route); the model part is **not** checked against
+  the engine's `/v1/models`.
+- **Resolution order:** an exact alias hit always resolves to its
+  backend+model, with the usual lane/preemption rules of that backend. The
+  client keeps its own name everywhere (`response.model`, streamed chunks).
+- **Unknown alias → 404** `not_found_error` listing the available alias names.
+  Once `aliases` is configured, the *bare* (no-slash) model namespace belongs
+  to the aliases: a bare unknown name is rejected instead of silently landing
+  on `default_backend`. Model ids containing a slash (`Qwen/Qwen3-32B`) and
+  explicit `<backend>/<model>` ids keep routing exactly as before. With no
+  `aliases` configured at all, bare ids still fall through to
+  `default_backend` (the pre-alias behaviour).
+- **Alias target absent from the engine → still routed.** Discovery and
+  routing are independent: a stale alias sends the request and the engine
+  answers with its own error (e.g. model not found). Fail-open on purpose —
+  discovery is cached/best-effort, and a `/v1/models` blip must not take the
+  front door down.
+
+### What `/v1/models` advertises
+
+Merged raw ids **plus** the aliases. Raw backend models appear prefixed
+(`abyss/deepseek-v4.1-flash`, `owned_by: <backend>`); each configured alias
+appears as its own entry with `owned_by: concierge`. Clients picking a model
+from the listing therefore see both the stable names and the raw escape
+hatch; repointing an alias never removes an id clients might have cached.
+
+## Configuration
+
+Plain YAML, same shape the old ansible template rendered. See
+[`config.example.yml`](config.example.yml) for the full annotated version.
+The file contains API keys: keep it out of git, mode `0600` — `.dockerignore`
+excludes `config.yml` so it can never bake into the image.
+
+| Field | Meaning |
+|---|---|
+| `listen`, `port` | Bind address (default `0.0.0.0:8080`) |
+| `chat_api_key` | Bearer token for the chat lane and `/v1/models`; compared with `hmac.compare_digest`, never forwarded upstream |
+| `bg_api_key` | Bearer token for the background lane; defaults to `chat_api_key` |
+| `aliases` | Stable name → `<backend>/<model>` (see above) |
+| `default_backend` | Where a bare model id goes (only reachable when no alias claims it) |
+| `models_cache_seconds` | `/v1/models` discovery cache (default 60; stale data is served when an engine is down) |
+| `backends[].name` | Model-id prefix and `owned_by` value; unique |
+| `backends[].base_url` | API root including `/v1`; `/models`, `/chat/completions`, `/completions`, `/strata/cancel` are appended |
+| `backends[].api_key` | Sent upstream as `Authorization: Bearer …`; omit for a key-less engine |
+| `backends[].host_header` | `Host` header sent upstream instead of the URL host (engines behind DNS-rebinding protection) |
+| `backends[].limit` | Concurrent upstream requests admitted to this backend |
+| `backends[].cancel` | `strata_cancel` enables `POST /v1/strata/cancel`; `none` is queue-only |
+| `backends[].resume` | Re-send after preemption; requires `strata_cancel` |
+| `backends[].preempt` | Defaults to `cancel == strata_cancel`; set `false` to keep background jobs running |
+| `backends[].completions` | Serve legacy `/v1/completions` for this backend |
+| `backends[].connect_timeout` / `read_timeout` / `heartbeat_seconds` | Per-backend overrides (defaults 10, 1800, 10; global defaults also accepted at top level) |
+
+## Lanes
+
+Per backend there is an in-flight `limit` and one queue per lane. Admission
+order: **chat, then resumed background, then queued background.** A queued
+chat never waits behind background work; while every slot runs preemptable
+background work, a waiting chat preempts one.
+
+Requests on the background lane (`/bg/...` or `X-Priority: background`)
+authenticate against `bg_api_key`. While a job waits for a slot, a streaming
+client receives an SSE comment (`: keep-alive`) every `heartbeat_seconds`.
+
+## Preemption and resume
+
+The router always requests `stream: true` upstream, even for a non-streaming
+client: a non-streaming request has no cancel path. For the background lane on
+a `resume` backend it also sends `strata_resume: true`, which makes the engine
+(Strata/abyss) register the answer with a cancelable job id.
+
+When a chat needs the last slot on such a backend:
+
+1. The router `POST`s `{"id": "<jid>"}` to `/v1/strata/cancel`; the engine
+   stops at the next token.
+2. The router stops reading the upstream stream and releases the slot.
+3. The chat runs.
+4. The router re-sends the **original** request with the partial assistant
+   turn appended (`content` and, when present, `reasoning_content`) and
+   `strata_resume: true`, then forwards the new deltas into the same client
+   stream. The client sees one continuous SSE response: one `id`, one
+   `finish_reason`, one `[DONE]`.
+
+**Limits — read these before trusting preemption:**
+
+- It **arms only after the background segment's first SSE chunk**, because the
+  cancel id comes from that chunk. A chat arriving during a long prefill waits
+  for the whole prefill before the slot frees.
+- It works **only on backends with `cancel: strata_cancel` support** (and
+  `resume: true`). Elsewhere background work simply queues (`limit`), never
+  preempted.
+- A background job that already emitted a **tool call** is not preempted: a
+  partial tool call cannot be replayed.
+- The engine has no assistant-prefix/continue flag: the resumed generation is
+  a **new assistant turn continuing the answer**, not a token-exact
+  continuation of the interrupted sample. The seam is exact for tokens already
+  sent (nothing duplicated or lost), but the continuation may read differently
+  from what the model would have produced uninterrupted.
+- Resume relies on the engine's conversation-slot prefix reuse. The router
+  forwards `X-Claude-Code-Session-Id` unchanged across the resume so the
+  re-sent prompt finds the same slot.
+
+### Client disconnects
+
+- Chat: the upstream connection is closed, which cancels the engine.
+- Background: if a cancelable job id exists, the router `POST`s the cancel
+  endpoint before giving up; without an id there is nothing to cancel.
+
+## Running locally
+
+```sh
+cp config.example.yml config.yml   # fill in keys/backends; never commit this
+docker build -t concierge:local .
+docker run --rm -p 8080:8080 \
+  --cap-drop=ALL \
+  -v "$PWD/config.yml:/app/config.yml:ro" \
+  concierge:local
+curl -s -H "Authorization: Bearer $(yq .chat_api_key config.yml)" \
+  http://localhost:8080/v1/models | jq
+```
+
+The container runs as uid/gid `65534`, binds unprivileged 8080, and reads only
+the read-only config mount, so `--cap-drop=ALL` with no `cap_add` is enough.
+Reach engines over Docker networks the same way (the old deployment joined the
+`abyss`, `strata` and `nginx` networks by container name).
+
+## How the ansible role pins this image
+
+The deploying role ships no application code — it runs the published image,
+pinned by **tag plus digest** (house convention `v<VERSION>@sha256:...`):
+
+```yaml
+concierge_image: ghcr.io/juhovan/concierge:v0.1.0@sha256:<digest>
+```
+
+Release = push a `v<VERSION>` tag: `release.yml` builds and publishes
+`ghcr.io/juhovan/concierge:<version>` and `:latest`. Take the digest from the
+push (`docker buildx imagetools inspect ghcr.io/juhovan/concierge:<version>`)
+and pin it in the role's host vars. The operator supplies the runtime config
+file (same shape as `config.example.yml`, secrets included) as a plain
+0600 file mounted at `/app/config.yml`.
+
+## Development
+
+```sh
+python -m venv .venv
+.venv/bin/pip install -e '.[dev]'
+python -m pytest
+```
+
+`tests/` runs the router against an in-process fake OpenAI-style upstream:
+discovery merge/caching/stale, alias resolution + listing + unknown-alias 404,
+prefix routing, auth rejection, lane priority, the preempt/cancel/resume seam
+on the same job object, non-streaming clients, the `/v1/completions` 404 and
+its passthrough when `completions: true`.
+
+Renovate tracks everything version-ish: the `FROM python:3.13.18-slim` tag,
+the pins in `pyproject.toml`, and the pinned action SHAs/tags in
+`.github/workflows/`.
+
+## Versioning
+
+`v<MAJOR>.<MINOR>.<PATCH>` tags; the release publishes `:<version>` and
+`:latest`. The version lives in `concierge/__init__.py` and must match the
+tag.

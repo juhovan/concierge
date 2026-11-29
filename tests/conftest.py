@@ -1,0 +1,214 @@
+"""Shared fixtures: a fake OpenAI-style upstream and concierge wired to it."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+
+import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestClient, TestServer
+
+from concierge.app import create_app
+from concierge.config import Backend, Config
+
+CHAT_KEY = "chat-key"
+BG_KEY = "bg-key"
+
+
+def run(coro):
+    """Run one coroutine scenario in its own loop (no pytest-asyncio needed)."""
+    return asyncio.run(coro)
+
+
+class FakeUpstream:
+    """Minimal abyss: id-bearing chunks, a cancel endpoint, a stall gate.
+
+    `x_test_mode` in the request body selects the behaviour:
+      * `"stall"` — emit one token, then block until cancelled (bg preemption)
+      * anything else — emit its tokens immediately
+    A request with `strata_resume: true` is the resumed segment and emits the
+    continuation tokens only, like a real snapshot resume would.
+    """
+
+    def __init__(self) -> None:
+        self.requests: list[dict] = []
+        self.cancelled: list[str] = []
+        self.jobs: dict[str, asyncio.Event] = {}
+        self.produced = asyncio.Event()
+        self.gate = asyncio.Event()
+        self.models_hits = 0
+        self._next = 0
+
+    def app(self) -> web.Application:
+        app = web.Application()
+        app.router.add_get("/v1/models", self._models)
+        app.router.add_post("/v1/chat/completions", self._chat)
+        app.router.add_post("/v1/completions", self._completions)
+        app.router.add_post("/v1/strata/cancel", self._cancel)
+        return app
+
+    async def _models(self, request: web.Request) -> web.Response:
+        self.models_hits += 1
+        return web.json_response({"object": "list", "data": [
+            {"id": "fake-model", "created": 1, "object": "model"},
+            {"id": "other-model", "created": 2, "object": "model"},
+        ]})
+
+    async def _cancel(self, request: web.Request) -> web.Response:
+        body = await request.json()
+        jid = body.get("id")
+        self.cancelled.append(jid)
+        event = self.jobs.get(jid)
+        if event is not None:
+            event.set()
+        self.gate.set()
+        return web.json_response({"ok": True})
+
+    async def _chat(self, request: web.Request) -> web.StreamResponse:
+        body = await request.json()
+        self.requests.append({"body": body, "headers": dict(request.headers)})
+        self._next += 1
+        jid = f"job-{self._next}"
+        cancelled = asyncio.Event()
+        self.jobs[jid] = cancelled
+        messages = body.get("messages") or []
+        # A resumed segment is the original request plus the partial assistant turn;
+        # the first segment of a background job also carries strata_resume (it makes
+        # the job cancelable), so key on the appended assistant message, not the flag.
+        resume = bool(body.get("strata_resume")) and bool(messages) and messages[-1].get("role") == "assistant"
+        mode = body.get("x_test_mode")
+        tokens = ["B", "C"] if resume else (["A"] if mode == "stall" else ["Q"])
+        model = body.get("model", "")
+
+        resp = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+        await resp.prepare(request)
+        try:
+            await self._send(resp, self._chunk(jid, model, role="assistant"))
+            for token in tokens:
+                if cancelled.is_set():
+                    break
+                await self._send(resp, self._chunk(jid, model, content=token))
+                if mode == "stall" and not resume:
+                    self.produced.set()
+                    await self.gate.wait()
+                    if cancelled.is_set():
+                        break
+            if not cancelled.is_set():
+                await self._send(resp, self._chunk(jid, model, finish="stop"))
+                await resp.write(b"data: [DONE]\n\n")
+        except (ConnectionError, asyncio.CancelledError):
+            pass
+        finally:
+            try:
+                await resp.write_eof()
+            except (ConnectionError, RuntimeError):
+                pass
+        return resp
+
+    async def _completions(self, request: web.Request) -> web.Response:
+        body = await request.json()
+        self.requests.append({"body": body, "headers": dict(request.headers)})
+        return web.json_response({"object": "text_completion",
+                                  "choices": [{"index": 0, "text": "done", "finish_reason": "stop"}]})
+
+    @staticmethod
+    async def _send(resp: web.StreamResponse, chunk: dict) -> None:
+        await resp.write(b"data: " + json.dumps(chunk).encode() + b"\n\n")
+
+    @staticmethod
+    def _chunk(jid: str, model: str, role: str | None = None, content: str | None = None,
+               finish: str | None = None) -> dict:
+        delta = {}
+        if role:
+            delta["role"] = role
+        if content is not None:
+            delta["content"] = content
+        return {
+            "id": jid,
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": model,
+            "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+        }
+
+
+def make_backend(base_url: str, **overrides) -> Backend:
+    values = dict(
+        name="abyss",
+        base_url=base_url,
+        api_key=None,
+        host_header=None,
+        limit=1,
+        cancel="strata_cancel",
+        resume=True,
+        completions=False,
+        connect_timeout=5,
+        read_timeout=10,
+        preempt=True,
+        heartbeat_seconds=0.05,
+    )
+    values.update(overrides)
+    return Backend(**values)
+
+
+def make_config(backend: Backend, **overrides) -> Config:
+    values = dict(
+        listen="127.0.0.1",
+        port=0,
+        default_backend=backend.name,
+        chat_api_key=CHAT_KEY,
+        bg_api_key=BG_KEY,
+        models_cache_seconds=60,
+        backends={backend.name: backend},
+        aliases={},
+    )
+    values.update(overrides)
+    return Config(**values)
+
+
+class Rig:
+    """Fake upstream + concierge app + a client, in one running loop."""
+
+    def __init__(self) -> None:
+        self.fake = FakeUpstream()
+        self.upstream: TestServer | None = None
+        self.router: TestServer | None = None
+        self.client: TestClient | None = None
+        self.config: Config | None = None
+
+    async def start(self, config_overrides: dict | None = None, **backend_overrides) -> None:
+        self.upstream = TestServer(self.fake.app())
+        await self.upstream.start_server()
+        base_url = f"http://127.0.0.1:{self.upstream.port}/v1"
+        backend = make_backend(base_url, **backend_overrides)
+        self.config = make_config(backend, **(config_overrides or {}))
+        self.router = TestServer(await create_app(self.config))
+        await self.router.start_server()
+        self.client = TestClient(self.router)
+
+    async def close(self) -> None:
+        if self.client is not None:
+            await self.client.close()
+        if self.router is not None:
+            await self.router.close()
+        if self.upstream is not None:
+            await self.upstream.close()
+
+    def headers(self, key: str = CHAT_KEY) -> dict:
+        return {"Authorization": f"Bearer {key}"}
+
+    def sse_events(self, text: str) -> list[dict]:
+        events = []
+        for block in text.split("\n\n"):
+            block = block.strip()
+            if not block or block.startswith(":") or block == "data: [DONE]":
+                continue
+            if block.startswith("data: "):
+                events.append(json.loads(block[6:]))
+        return events
+
+
+@pytest.fixture
+def rig():
+    yield Rig
