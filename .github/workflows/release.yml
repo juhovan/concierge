@@ -9,7 +9,13 @@ permissions:
   packages: write
 
 jobs:
+  ci:
+    # Gate the publish on the same pytest + docker build PRs run, so a tag on
+    # a red commit cannot ship.
+    uses: ./.github/workflows/ci.yml
+
   publish:
+    needs: ci
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -25,8 +31,7 @@ jobs:
         with:
           images: ghcr.io/juhovan/concierge
           tags: |
-            type=semver,pattern={{version}}
-            type=raw,value=latest
+            type=semver,pattern=v{{version}}
       - uses: docker/build-push-action@v7.4.0
         with:
           context: .

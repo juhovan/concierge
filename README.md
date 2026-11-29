@@ -61,7 +61,8 @@ hatch; repointing an alias never removes an id clients might have cached.
 
 Plain YAML, same shape the old ansible template rendered. See
 [`config.example.yml`](config.example.yml) for the full annotated version.
-The file contains API keys: keep it out of git, mode `0600` — `.dockerignore`
+The file contains API keys: keep it out of git, mode `0600` **owned by
+`65534:65534`** (the container's uid; see "Running locally") — `.dockerignore`
 excludes `config.yml` so it can never bake into the image.
 
 | Field | Meaning |
@@ -142,6 +143,7 @@ When a chat needs the last slot on such a backend:
 
 ```sh
 cp config.example.yml config.yml   # fill in keys/backends; never commit this
+chown 65534:65534 config.yml       # keep 0600, but hand it to the container uid
 docker build -t concierge:local .
 docker run --rm -p 8080:8080 \
   --cap-drop=ALL \
@@ -153,6 +155,8 @@ curl -s -H "Authorization: Bearer $(yq .chat_api_key config.yml)" \
 
 The container runs as uid/gid `65534`, binds unprivileged 8080, and reads only
 the read-only config mount, so `--cap-drop=ALL` with no `cap_add` is enough.
+The `0600` config must be **owned by `65534:65534`** (`chown` above; root-owned
+would mean `PermissionError` at startup — the bind mount keeps host ownership).
 Reach engines over Docker networks the same way (the old deployment joined the
 `abyss`, `strata` and `nginx` networks by container name).
 
@@ -165,12 +169,17 @@ pinned by **tag plus digest** (house convention `v<VERSION>@sha256:...`):
 concierge_image: ghcr.io/juhovan/concierge:v0.1.0@sha256:<digest>
 ```
 
-Release = push a `v<VERSION>` tag: `release.yml` builds and publishes
-`ghcr.io/juhovan/concierge:<version>` and `:latest`. Take the digest from the
-push (`docker buildx imagetools inspect ghcr.io/juhovan/concierge:<version>`)
-and pin it in the role's host vars. The operator supplies the runtime config
-file (same shape as `config.example.yml`, secrets included) as a plain
-0600 file mounted at `/app/config.yml`.
+Release = push a `v<VERSION>` tag: `release.yml` first runs `ci.yml` via
+`workflow_call` (a tag on a red commit cannot ship), then publishes
+`ghcr.io/juhovan/concierge:v<version>` and `:latest` (the `v` is kept in the
+image tag so the pin form matches the git tag; `:latest` only for
+non-prerelease semver). Take the digest from the push
+(`docker buildx imagetools inspect ghcr.io/juhovan/concierge:v<version>`) and
+pin it in the role's host vars. The operator supplies the runtime config file
+(same shape as `config.example.yml`, secrets included) as a plain 0600 file
+**owned by `65534:65534`** — the role must render it that way (`owner`/`group`
+on the template task), or the container cannot read it at startup — mounted
+read-only at `/app/config.yml`.
 
 ## Development
 
@@ -186,9 +195,9 @@ prefix routing, auth rejection, lane priority, the preempt/cancel/resume seam
 on the same job object, non-streaming clients, the `/v1/completions` 404 and
 its passthrough when `completions: true`.
 
-Renovate tracks everything version-ish: the `FROM python:3.13.18-slim` tag,
-the pins in `pyproject.toml`, and the pinned action SHAs/tags in
-`.github/workflows/`.
+Renovate is enabled by [`renovate.json`](renovate.json) (house config, same
+extends as trollaus/abyss-image): the `FROM python:3.13.18-slim` tag, the pins
+in `pyproject.toml`, and the pinned action tags in `.github/workflows/`.
 
 ## Versioning
 
