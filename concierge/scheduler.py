@@ -66,6 +66,7 @@ class BackendScheduler:
         self._resume: deque[Job] = deque()
         self._bg: deque[Job] = deque()
         self._task: asyncio.Task | None = None
+        self.preemptions = 0  # preempt.set() triggers; the landing page counter
 
     async def start(self) -> None:
         self._task = asyncio.create_task(self._loop(), name=f"concierge-sched-{self.backend.name}")
@@ -126,6 +127,20 @@ class BackendScheduler:
         for job in self._running:
             if job.preemptable and not job.preempt.is_set():
                 job.preempt.set()
+                self.preemptions += 1  # counted once per trigger, on the set() transition
+
+    def snapshot(self) -> dict:
+        """Current running jobs and queue depths; no lock — the event loop reads
+        these fields between scheduler steps, which is fine for a status page."""
+        return {
+            "running": [
+                {"model": job.model, "lane": job.lane, "preempted": job.preempted,
+                 "resuming": job.resuming, "started": job.started}
+                for job in self._running
+            ],
+            "queues": {"chat": len(self._chat), "resume": len(self._resume),
+                       "bg": len(self._bg)},
+        }
 
     def _pick(self) -> Job | None:
         for queue in (self._chat, self._resume, self._bg):
