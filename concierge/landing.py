@@ -9,6 +9,9 @@ from `GET /stats`, the machine-readable twin of this page.
 from __future__ import annotations
 
 import html
+import json
+import shlex
+import unicodedata
 
 from . import __version__
 from .config import Config
@@ -53,6 +56,8 @@ code,pre{background:var(--code);border-radius:4px}
 code{padding:.05rem .25em}
 pre{padding:.6rem .8rem;overflow-x:auto;border:1px solid var(--line)}
 pre code{background:none;padding:0}
+button{font:inherit;font-size:.8rem;padding:.1rem .55rem;border:1px solid var(--line);
+       border-radius:4px;background:var(--code);color:var(--fg);cursor:pointer}
 .mut{color:var(--mut)}
 .ver{color:var(--mut);font-weight:400;font-size:1rem}
 .num{text-align:right}
@@ -69,6 +74,18 @@ _SCRIPT = """
     return (h ? h + "h " : "") + m + "m " + (d % 60) + "s";
   }
   document.querySelectorAll(".origin").forEach(function (e) { e.textContent = location.origin; });
+  var copy = document.getElementById("copy-dirs");
+  if (copy) {
+    copy.disabled = !navigator.clipboard;
+    copy.addEventListener("click", function () {
+      var block = document.getElementById("agent-dirs");
+      if (!block || !navigator.clipboard) return;
+      navigator.clipboard.writeText(block.textContent).then(function () {
+        copy.textContent = "Copied";
+        setTimeout(function () { copy.textContent = "Copy block"; }, 1500);
+      }).catch(function () {});
+    });
+  }
   function tick() {
     fetch("stats", { headers: { "Accept": "application/json" } })
       .then(function (r) { return r.ok ? r.json() : null; })
@@ -96,6 +113,34 @@ def _e(value: object) -> str:
     return html.escape(str(value))
 
 
+# Control characters would split the one-line-per-entry directions block, so
+# an alias/backend name spells them out instead (`a"b\x0aINJECTED`).
+_CONTROL = str.maketrans({chr(c): f"\\x{c:02x}" for c in [*range(0x20), 0x7F]})
+
+
+def _flat(value: object) -> str:
+    return str(value).translate(_CONTROL)
+
+
+def _json_arg(body: dict) -> str:
+    """Example `-d` argument: `json.dumps` keeps the payload valid JSON for
+    any model name (quotes, newlines) and `shlex.quote` keeps it one shell
+    word, so a hostile alias cannot break the curl example or add a line.
+    """
+    return shlex.quote(json.dumps(body))
+
+
+def _width(text: str) -> int:
+    """Columns `text` occupies in a terminal — a stdlib approximation of
+    wcwidth (no dependency): combining marks take none, East-Asian Wide and
+    Fullwidth take two. Only the cosmetic `->` alignment of the alias listing
+    uses it; plain `len` misaligns that column on non-ASCII aliases.
+    """
+    return sum(0 if unicodedata.combining(c)
+               else 2 if unicodedata.east_asian_width(c) in ("W", "F")
+               else 1 for c in text)
+
+
 def _uptime(seconds: float) -> str:
     total = int(seconds)
     hours, rest = divmod(total, 3600)
@@ -117,6 +162,75 @@ def _endpoints() -> str:
             "<code>/bg/v1/completions</code> — or <code>X-Priority: background</code> on "
             "the normal paths. Every endpoint except <code>/healthz</code> needs "
             "<code>Authorization: Bearer …</code>.</p>")
+
+def _directions(config: Config, origin: str) -> str:
+    """One fenced, paste-ready directions block for a coding agent's config.
+
+    Built from the live config — the two lanes, the real alias table, working
+    examples — plus the origin of the request being answered, so what is copied
+    works as-is on the deployed site or on a dev port. It NEVER contains a key
+    value: only the `$LLM_TOKEN` placeholder. Operator input (alias names and
+    targets) is escaped like everything else on the page, and control
+    characters in it are spelled out (`_flat`) so no name can add a line to a
+    block that agents read and copy line by line.
+    """
+    lines = [
+        "# concierge - one OpenAI-compatible endpoint for the local engines.",
+        f"#   interactive lane: {origin}/v1      (preempts background work where supported)",
+        f"#   background lane:  {origin}/bg/v1   (or header X-Priority: background)",
+        "# Authenticate: Authorization: Bearer <your token>  (never the router's own key)",
+        "#",
+    ]
+    # The lane promise, told straight: only a cancel-capable, preempt-enabled
+    # backend interrupts a running background segment; elsewhere a chat still
+    # goes first but waits for the next free slot.
+    cancelable = sorted(_flat(name) for name, backend in config.backends.items()
+                        if backend.can_cancel and backend.preempt)
+    if cancelable:
+        lines += [
+            "# A chat preempts running background work on the engines that can cancel",
+            f"#   ({', '.join(cancelable)}); elsewhere background work only queues.",
+        ]
+    else:
+        lines += [
+            "# No cancel-capable engine here, so running background work is never",
+            "#   interrupted: a chat still goes first, but only for the next free slot.",
+        ]
+    lines.append("#")
+    if config.aliases:
+        entries = [(_flat(name), _flat(target))
+                   for name, target in sorted(config.aliases.items())]
+        width = max(_width(name) for name, _ in entries)
+        lines.append("# Models - use an alias or a full <backend>/<model> id.")
+        for name, target in entries:
+            # f"{name:<{width}}" pads by code points, not display columns;
+            # pad by _width so CJK/combining aliases still align the arrow.
+            pad = max(0, width - _width(name))
+            lines.append(f"#   {name}{' ' * pad} -> {target}")
+        lines.append("# A bare model name outside the aliases is a 404 by design.")
+    else:
+        lines += [
+            "# Models - no aliases configured: address an engine as <backend>/<model>;",
+            f"#   a bare name (no slash) routes to {_flat(config.default_backend)}.",
+        ]
+    example = sorted(config.aliases)[0] if config.aliases else f"{config.default_backend}/<model>"
+    payload = {"model": example, "messages": [{"role": "user", "content": "hi"}]}
+    lines += [
+        "#",
+        "# curl:",
+        f'#   curl -s {origin}/v1/models -H "Authorization: Bearer $LLM_TOKEN"',
+        f"#   curl -s {origin}/v1/chat/completions \\",
+        '#     -H "Authorization: Bearer $LLM_TOKEN" -H "Content-Type: application/json" \\',
+        f"#     -d {_json_arg(payload)}",
+        "#",
+        "# Python (openai SDK):",
+        f'#   client = OpenAI(base_url="{origin}/v1", api_key=os.environ["LLM_TOKEN"])',
+    ]
+    return ('<p class="mut">Paste this into an agent config or prompt. '
+            '<button id="copy-dirs" type="button" title="Copy the whole block. '
+            'Needs a secure context: when the browser blocks the clipboard '
+            'API, select the text and copy it by hand.">Copy block</button></p>'
+            f'<pre><code id="agent-dirs">{_e("\n".join(lines))}</code></pre>')
 
 
 def _aliases(config: Config) -> str:
@@ -178,18 +292,20 @@ def _requests(counters: dict[str, int], uptime_seconds: float) -> str:
 
 def _curl(config: Config) -> str:
     model = sorted(config.aliases)[0] if config.aliases else f"{config.default_backend}/<model>"
-    payload = ('{"model": "' + model + '", "messages": [{"role": "user", "content": "hello"}],'
-               ' "stream": true}')
+    # Same construction as the directions block: valid JSON whatever the
+    # alias holds, one shell word.
+    payload = _json_arg({"model": model, "messages": [{"role": "user", "content": "hello"}],
+                         "stream": True})
     chat = ('curl -sN \\\n'
             '  -H "Authorization: Bearer $CONCIERGE_API_KEY" \\\n'
             '  -H "Content-Type: application/json" \\\n'
             '  <span class="origin"></span>/v1/chat/completions \\\n'
-            f"  -d '{_e(payload)}'")
+            f"  -d {_e(payload)}")
     bg = ('curl -sN \\\n'
           '  -H "Authorization: Bearer $CONCIERGE_BG_KEY" \\\n'
           '  -H "Content-Type: application/json" \\\n'
           '  <span class="origin"></span>/bg/v1/chat/completions \\\n'
-          f"  -d '{_e(payload)}'")
+          f"  -d {_e(payload)}")
     return ("<pre><code>" + chat + "</code></pre>"
             '<p class="mut">Background job (yields the slot to chat, resumes after):</p>'
             "<pre><code>" + bg + "</code></pre>"
@@ -199,7 +315,7 @@ def _curl(config: Config) -> str:
 
 
 def render_index(config: Config, schedulers: dict[str, BackendScheduler],
-                 counters: dict[str, int], uptime_seconds: float) -> str:
+                 counters: dict[str, int], uptime_seconds: float, origin: str) -> str:
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -215,6 +331,8 @@ model aliases, and interactive chat that gets the slot — background work is pr
 and resumed, spliced into one continuous stream.</p>
 <h2>Endpoints</h2>
 {_endpoints()}
+<h2>Use from an agent</h2>
+{_directions(config, origin)}
 <h2>Model aliases</h2>
 {_aliases(config)}
 <h2>Backends</h2>

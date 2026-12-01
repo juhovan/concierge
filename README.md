@@ -190,6 +190,16 @@ The page shows:
 
 - the endpoint table (`/v1/models`, both completion endpoints, the `/bg/…`
   background equivalents or `X-Priority: background`, `/healthz`, `/stats`);
+- **Use from an agent**: one fenced, copy-paste-ready directions block — the
+  two lane URLs, the bearer-token convention, every configured alias
+  (`name -> backend/model`, or the `<backend>/<model>` fallback when there are
+  none), a working curl and an openai-SDK line — meant to be pasted straight
+  into a coding agent's config or prompt, with a copy button (the `<pre>` is
+  fully usable without JS). It is generated from the live config at render
+  time and **never contains a key value**, only a `$LLM_TOKEN` placeholder;
+  the URLs carry the *request's own origin* (Host header, scheme from
+  `X-Forwarded-Proto`), so they read correctly through the nginx site and on
+  a dev port alike;
 - the configured aliases (`alias → backend/model`) and the note that a bare
   model name outside them is a 404;
 - per backend: `base_url`, `limit`, capabilities (cancel / resume / preempt /

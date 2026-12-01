@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import html
 import json
-
+import shlex
 import aiohttp
 
 from conftest import BG_KEY, CHAT_KEY, Rig, run
@@ -425,6 +426,151 @@ def test_landing_page_lists_endpoints_aliases_and_backends(rig):
                 assert path in page
             assert "architect" in page and "grunt" in page
             assert "abyss" in page
+        finally:
+            await r.close()
+
+    run(scenario())
+
+
+def directions_block(page: str) -> str:
+    """The text of the `Use from an agent` block, unescaped — what the copy
+    button puts on the clipboard."""
+    marker = '<code id="agent-dirs">'
+    start = page.index(marker) + len(marker)
+    return html.unescape(page[start:page.index("</code></pre>", start)])
+
+
+def test_landing_page_carries_a_paste_ready_agent_directions_block(rig):
+    async def scenario():
+        r = rig()
+        await r.start(config_overrides=dict(ALIAS_CONFIG))
+        try:
+            response = await r.client.get("/", headers=r.headers())
+            page = await response.text()
+            assert "<h2>Use from an agent</h2>" in page
+            # An agent should hit it first: after the endpoint table, before
+            # the alias table.
+            assert (page.index("/bg/v1/chat/completions</code>")
+                    < page.index("<h2>Use from an agent</h2>")
+                    < page.index("<h2>Model aliases</h2>"))
+            origin = str(r.client.make_url("/").origin())
+            block = directions_block(page)
+            for line in (f"{origin}/v1", f"{origin}/bg/v1", "$LLM_TOKEN",
+                         "X-Priority: background"):
+                assert line in block, line
+            # Every configured alias, as an aligned `name -> target` line.
+            width = max(len(name) for name in ALIAS_CONFIG["aliases"])
+            for name, target in ALIAS_CONFIG["aliases"].items():
+                assert f"#   {name:<{width}} -> {target}" in block, name
+            # Abyss is cancel-capable and preemptable, so the block may say so.
+            assert "preempts running background work" in block
+            assert "abyss" in block
+            # Progressive enhancement: a copy button, and a <pre> that stands
+            # on its own.
+            assert 'id="copy-dirs"' in page
+            assert 'navigator.clipboard.writeText' in page
+        finally:
+            await r.close()
+
+    run(scenario())
+
+
+def test_directions_block_escapes_a_hostile_alias(rig):
+    async def scenario():
+        r = rig()
+        hostile = "<img src=x onerror=alert(1)>"
+        await r.start(config_overrides={"aliases": {hostile: f"abyss/{hostile}"}})
+        try:
+            response = await r.client.get("/", headers=r.headers())
+            page = await response.text()
+            assert "<img src=x" not in page  # raw anywhere, in or out of the block
+            block = directions_block(page)
+            assert f"{hostile} -> abyss/{hostile}" in block  # readable as text
+            assert f"&lt;img src=x onerror=alert(1)&gt;" in page
+            assert "<script>alert(1)</script>" not in page
+        finally:
+            await r.close()
+
+    run(scenario())
+
+
+def test_directions_block_survives_a_quote_and_newline_in_an_alias(rig):
+    async def scenario():
+        r = rig()
+        hostile = 'a"b\nINJECTED'
+        await r.start(config_overrides={"aliases": {hostile: "abyss/m1"}})
+        try:
+            response = await r.client.get("/", headers=r.headers())
+            block = directions_block(await response.text())
+            # One line per entry: the alias newline cannot inject a bare line,
+            # and its quote cannot break the curl -d payload.
+            assert all(line.startswith("#") for line in block.splitlines())
+            payload_lines = [line for line in block.splitlines() if " -d " in line]
+            assert len(payload_lines) == 1
+            body = json.loads(shlex.split(payload_lines[0].split(" -d ", 1)[1])[0])
+            assert body["model"] == hostile
+            assert body["messages"] == [{"role": "user", "content": "hi"}]
+        finally:
+            await r.close()
+
+    run(scenario())
+
+
+def test_directions_block_documents_raw_ids_when_no_alias_is_configured(rig):
+    async def scenario():
+        r = rig()
+        await r.start()  # conftest default: aliases = {}
+        try:
+            response = await r.client.get("/", headers=r.headers())
+            page = await response.text()
+            block = directions_block(page)
+            assert "no aliases configured" in block
+            assert "<backend>/<model>" in block
+            assert "routes to abyss" in block  # the default backend, by name
+            assert "abyss/<model>" in block  # the curl example is usable too
+        finally:
+            await r.close()
+
+    run(scenario())
+
+
+def test_no_configured_key_appears_on_the_landing_page(rig):
+    async def scenario():
+        r = rig()
+        await r.start(config_overrides=dict(ALIAS_CONFIG))
+        try:
+            response = await r.client.get("/", headers=r.headers())
+            page = await response.text()
+            for key in (CHAT_KEY, BG_KEY):
+                assert key not in page
+            assert "$LLM_TOKEN" in directions_block(page)  # placeholder only
+        finally:
+            await r.close()
+
+    run(scenario())
+
+
+def test_directions_block_urls_follow_the_request_origin(rig):
+    async def scenario():
+        r = rig()
+        await r.start(config_overrides=dict(ALIAS_CONFIG))
+        try:
+            response = await r.client.get("/", headers=r.headers())
+            block = directions_block(await response.text())
+            origin = str(r.client.make_url("/").origin())
+            assert origin.startswith("http://127.0.0.1:")
+            assert origin in block
+            # No deployed hostname baked into the source of the page.
+            assert "llm.24-7.fi" not in block
+
+            # Behind the TLS proxy the Host header carries the public name and
+            # X-Forwarded-Proto the public scheme; both must show up.
+            response = await r.client.get("/", headers={
+                **r.headers(), "Host": "llm.24-7.fi", "X-Forwarded-Proto": "https"})
+            block = directions_block(await response.text())
+            assert "https://llm.24-7.fi/v1" in block
+            assert "https://llm.24-7.fi/bg/v1" in block
+            assert origin not in block
         finally:
             await r.close()
 
