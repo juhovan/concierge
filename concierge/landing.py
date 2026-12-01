@@ -23,6 +23,9 @@ ENDPOINTS = [
 ]
 
 # (label, counter key — identical in app["counters"] and /stats "requests")
+# `finished_ok` / `failed_upstream` / `abandoned_client` count per CLIENT
+# REQUEST, not per upstream segment: a preempted-then-resumed job is two
+# upstream calls but exactly one finish.
 COUNTERS = [
     ("Accepted chat requests", "accepted_chat"),
     ("Accepted background requests", "accepted_bg"),

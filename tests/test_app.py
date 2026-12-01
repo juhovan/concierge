@@ -4,6 +4,8 @@ import asyncio
 import dataclasses
 import json
 
+import aiohttp
+
 from conftest import BG_KEY, CHAT_KEY, Rig, run
 
 MESSAGES = [{"role": "user", "content": "hi"}]
@@ -13,6 +15,11 @@ def chat_body(**overrides) -> dict:
     body = {"model": "abyss/fake-model", "messages": MESSAGES, "stream": False}
     body.update(overrides)
     return body
+
+
+async def counters_of(r) -> dict:
+    response = await r.client.get("/stats", headers=r.headers())
+    return (await response.json())["requests"]
 
 
 def test_health_is_open_and_reports_backends(rig):
@@ -590,6 +597,72 @@ def test_snapshot_reports_queue_depth_while_the_upstream_is_busy(rig):
             snap = scheduler.snapshot()
             assert snap["running"] == []
             assert snap["queues"] == {"chat": 0, "resume": 0, "bg": 0}
+        finally:
+            await r.close()
+
+    run(scenario())
+
+
+def test_upstream_error_finishes_as_failed_upstream(rig):
+    async def scenario():
+        r = rig()
+        await r.start()
+        try:
+            response = await r.client.post("/v1/chat/completions",
+                                           json=chat_body(x_test_mode="error500"),
+                                           headers=r.headers())
+            assert response.status == 500
+            error = (await response.json())["error"]
+            assert error["message"] == "boom"
+            assert error["type"] == "upstream_error"
+
+            stats = await counters_of(r)
+            assert stats["failed_upstream"] == 1
+            assert stats["finished_ok"] == 0
+            assert stats["abandoned_client"] == 0
+        finally:
+            await r.close()
+
+    run(scenario())
+
+
+def test_client_disconnect_midstream_finishes_as_abandoned(rig):
+    """The stall mode blocks the upstream after one chunk; the client session
+    is closed outright, and the app notices through a failed keep-alive write
+    (ClientGone -> job.abandoned) within heartbeat_seconds.
+
+    Seam in the test, not the app: aiohttp's TestServer forces
+    handler_cancellation=True, which cancels the handler coroutine the moment
+    the connection dies — the notice path production never takes (web.run_app
+    defaults it to False). Flipping the runner back to the production default
+    exercises the real ClientGone path.
+    """
+    async def scenario():
+        r = rig()
+        await r.start()
+        r.router.runner.server.handler_cancellation = False
+        try:
+            async with aiohttp.ClientSession() as sess:
+                response = await sess.post(r.client.make_url("/v1/chat/completions"),
+                                           json=chat_body(stream=True, x_test_mode="stall"),
+                                           headers=r.headers(), timeout=aiohttp.ClientTimeout(total=15))
+                assert response.status == 200
+                first = await response.content.readuntil(b"\n\n")
+                assert first.startswith(b"data: ")
+            # The with-block closed the session: the connection is gone.
+
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + 10
+            while True:
+                stats = await counters_of(r)
+                if stats["abandoned_client"] == 1:
+                    break
+                if loop.time() > deadline:
+                    raise AssertionError("abandoned_client never moved")
+                await asyncio.sleep(0.02)
+            assert stats["accepted_chat"] == 1
+            assert stats["finished_ok"] == 0
+            assert stats["failed_upstream"] == 0
         finally:
             await r.close()
 

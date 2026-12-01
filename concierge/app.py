@@ -444,7 +444,7 @@ def _count_finished(counters: dict[str, int], job: Job) -> None:
 async def handle_index(request: web.Request) -> web.Response:
     app = request.app
     page = render_index(app["config"], app["schedulers"], _counters(app), _uptime(app))
-    return web.Response(text=page, content_type="text/html")
+    return web.Response(text=page, content_type="text/html", charset="utf-8")
 
 
 def _stats_payload(app: web.Application) -> dict:
