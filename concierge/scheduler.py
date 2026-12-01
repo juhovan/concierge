@@ -56,6 +56,25 @@ class BackendScheduler:
 
     Order: chat, resumed background, queued background. When every slot is busy
     with preemptable background work, a waiting chat preempts one.
+
+    With `backend.pause_bg_during_chat` (the default) a running chat also holds
+    the *new-submission* background queue: while any chat occupies a slot,
+    nothing from `_bg` is admitted, so an interactive request gets the engine's
+    full concurrency and token rate instead of splitting them. Two deliberate
+    limits, both easy to flip here if the tradeoff changes:
+
+    * Jobs already generating are not stopped. Cancelling mid-stream needs a
+      cancel-capable engine (that is the `preempt` path below), and a running
+      job already holds its slot — pausing it changes nothing for the chat.
+    * `_resume` keeps flowing. A resumed segment continues an answer the client
+      has already seen part of, so it finishes work that started rather than
+      being a new bg submission; parking it would hold a partial answer for the
+      whole chat. This also leaves the preempt/resume seam exactly as before,
+      which is what a single-slot preemptable backend relies on.
+
+    A chat can never wait on the paused queue — it is picked first — and with
+    `limit: 1` the gate is a no-op (the chat fills the only slot anyway): the
+    gate only skips `_bg`, it never blocks admission of anything else.
     """
 
     def __init__(self, backend: Backend) -> None:
@@ -119,6 +138,14 @@ class BackendScheduler:
                         continue
                 await self._cond.wait()
 
+    def _chat_running(self) -> bool:
+        """A chat occupies a slot right now (its generation may be in flight)."""
+        return any(job.lane == "chat" for job in self._running)
+
+    def bg_paused(self) -> bool:
+        """New background jobs are held off because a chat is running."""
+        return self.backend.pause_bg_during_chat and self._chat_running()
+
     def _preempt_background(self) -> None:
         if not self._chat:
             return
@@ -130,8 +157,9 @@ class BackendScheduler:
                 self.preemptions += 1  # counted once per trigger, on the set() transition
 
     def snapshot(self) -> dict:
-        """Current running jobs and queue depths; no lock — the event loop reads
-        these fields between scheduler steps, which is fine for a status page."""
+        """Current running jobs, queue depths, and whether the background queue
+        is gated by a running chat; no lock — the event loop reads these fields
+        between scheduler steps, which is fine for a status page."""
         return {
             "running": [
                 {"model": job.model, "lane": job.lane, "preempted": job.preempted,
@@ -140,10 +168,17 @@ class BackendScheduler:
             ],
             "queues": {"chat": len(self._chat), "resume": len(self._resume),
                        "bg": len(self._bg)},
+            "bg_paused": self.bg_paused(),
         }
 
     def _pick(self) -> Job | None:
-        for queue in (self._chat, self._resume, self._bg):
+        # `_bg` last, and skipped entirely while a chat runs (see the class
+        # docstring). `_resume` is not gated: it finishes a segment that
+        # already started. The chat queue is checked first, so a waiting chat
+        # is never delayed by the gate — the pause can only ever hold bg work.
+        queues = (self._chat, self._resume) if self.bg_paused() else (
+            self._chat, self._resume, self._bg)
+        for queue in queues:
             if queue:
                 return queue.popleft()
         return None

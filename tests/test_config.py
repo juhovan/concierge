@@ -36,6 +36,8 @@ def test_defaults_and_derivations():
     assert config.default_backend == "abyss"
     assert config.bg_api_key == "chat"
     assert config.port == 8080
+    assert abyss.pause_bg_during_chat is True
+    assert vllm.pause_bg_during_chat is True
 
 
 def test_no_aliases_by_default():
@@ -120,6 +122,11 @@ def test_explicit_default_backend():
     ({"backends": [{"name": "x", "base_url": "ftp://x/v1"}]}, "base_url"),
     ({"backends": [{"name": "x", "base_url": "http://x/v1", "host_header": ""}]},
      "host_header"),
+    ({"backends": [{"name": "x", "base_url": "http://x/v1",
+                    "pause_bg_during_chat": "sometimes"}]},
+     "pause_bg_during_chat must be true or false"),
+    ({"backends": [{"name": "x", "base_url": "http://x/v1", "pause_bg_during_chat": 3}]},
+     "pause_bg_during_chat must be true or false"),
     ({"port": 70000}, "port out of range"),
 ])
 def test_rejects(overrides, message):
@@ -134,12 +141,14 @@ def test_per_backend_overrides():
         "completions": True, "connect_timeout": 2, "read_timeout": 60,
         "heartbeat_seconds": 5, "api_key": "upstream-key",
         "host_header": "vllm.24-7.fi",
+        "pause_bg_during_chat": False,
     }]))
     backend = config.backends["abyss"]
     assert backend.limit == 3
     assert backend.host_header == "vllm.24-7.fi"
     assert backend.resume is False
     assert backend.preempt is False
+    assert backend.pause_bg_during_chat is False
     assert backend.completions is True
     assert backend.connect_timeout == 2
     assert backend.read_timeout == 60

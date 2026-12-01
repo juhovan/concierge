@@ -33,6 +33,7 @@ class Backend:
     connect_timeout: float
     read_timeout: float
     preempt: bool
+    pause_bg_during_chat: bool
     heartbeat_seconds: float
 
     @property
@@ -103,6 +104,18 @@ def _number(raw: dict, key: str, default: float, minimum: float = 0) -> float:
     return value
 
 
+def _flag(raw: dict, key: str, default: bool) -> bool:
+    value = raw.get(key, default)
+    if isinstance(value, bool):
+        return value
+    # YAML quotes booleans easily, and bool("false") is True: accept only the
+    # two literal spellings and reject anything else rather than silently
+    # turning the feature on.
+    if isinstance(value, str) and value.strip().lower() in ("true", "false"):
+        return value.strip().lower() == "true"
+    raise ConfigError(f"{key} must be true or false, got {value!r}")
+
+
 def _backend(raw: dict, defaults: dict) -> Backend:
     name = raw.get("name")
     if not isinstance(name, str) or not name:
@@ -137,6 +150,7 @@ def _backend(raw: dict, defaults: dict) -> Backend:
         connect_timeout=_number(raw, "connect_timeout", defaults["connect_timeout"], 0.1),
         read_timeout=_number(raw, "read_timeout", defaults["read_timeout"], 1),
         preempt=bool(raw.get("preempt", cancel == CANCEL_STRATA and resume)),
+        pause_bg_during_chat=_flag(raw, "pause_bg_during_chat", True),
         heartbeat_seconds=_number(raw, "heartbeat_seconds", defaults["heartbeat_seconds"], 1),
     )
 

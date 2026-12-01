@@ -81,6 +81,7 @@ _SCRIPT = """
           put("b" + i + "-q-chat", b.queues.chat);
           put("b" + i + "-q-resume", b.queues.resume);
           put("b" + i + "-q-bg", b.queues.bg);
+          put("b" + i + "-pause", b.bg_paused ? "paused" : (b.pause_bg_during_chat ? "yes" : "no"));
         });
       })
       .catch(function () {});
@@ -137,6 +138,9 @@ def _backends(config: Config, schedulers: dict[str, BackendScheduler]) -> str:
     for i, name in enumerate(sorted(config.backends)):
         backend = config.backends[name]
         snap = schedulers[name].snapshot()
+        # The flag, but "paused" while the gate is actually holding bg back —
+        # the live state is what tells the operator the feature is working.
+        pause_cell = "paused" if snap["bg_paused"] else _cap(backend.pause_bg_during_chat)
         rows.append(
             "<tr>"
             f"<td><b>{_e(name)}</b></td>"
@@ -145,6 +149,7 @@ def _backends(config: Config, schedulers: dict[str, BackendScheduler]) -> str:
             f"<td>{_e(backend.cancel)}</td>"
             f"<td>{_cap(backend.resume)}</td>"
             f"<td>{_cap(backend.preempt)}</td>"
+            f'<td id="b{i}-pause">{pause_cell}</td>'
             f"<td>{_cap(backend.completions)}</td>"
             f'<td class="num" id="b{i}-running">{len(snap["running"])} / {backend.limit}</td>'
             f'<td class="num" id="b{i}-q-chat">{snap["queues"]["chat"]}</td>'
@@ -152,11 +157,15 @@ def _backends(config: Config, schedulers: dict[str, BackendScheduler]) -> str:
             f'<td class="num" id="b{i}-q-bg">{snap["queues"]["bg"]}</td>'
             "</tr>")
     return ("<table><tr><th>Backend</th><th>Base URL</th><th>Limit</th><th>Cancel</th>"
-            "<th>Resume</th><th>Preempt</th><th>Completions</th><th>In-flight</th>"
+            "<th>Resume</th><th>Preempt</th><th>Pause bg</th><th>Completions</th>"
+            "<th>In-flight</th>"
             "<th>Chat queue</th><th>Resumed-bg queue</th><th>Queued-bg queue</th></tr>"
             + "".join(rows) + "</table>"
             '<p class="mut">Resumed-bg: background jobs preempted for a chat, waiting for '
-            "their slot back; queued-bg: background jobs never started.</p>")
+            "their slot back; queued-bg: background jobs never started. "
+            "<i>Pause bg</i> is the <code>pause_bg_during_chat</code> setting; it reads "
+            "<b>paused</b> while a chat is in flight and new background jobs are held off "
+            "(a job already generating keeps running, and so do resumed segments).</p>")
 
 
 def _requests(counters: dict[str, int], uptime_seconds: float) -> str:

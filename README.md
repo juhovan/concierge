@@ -82,6 +82,7 @@ excludes `config.yml` so it can never bake into the image.
 | `backends[].cancel` | `strata_cancel` enables `POST /v1/strata/cancel`; `none` is queue-only |
 | `backends[].resume` | Re-send after preemption; requires `strata_cancel` |
 | `backends[].preempt` | Defaults to `cancel == strata_cancel`; set `false` to keep background jobs running |
+| `backends[].pause_bg_during_chat` | Default `true`: hold *new* background submissions while a chat is in flight on this backend (see "Pausing background submissions") |
 | `backends[].completions` | Serve legacy `/v1/completions` for this backend |
 | `backends[].connect_timeout` / `read_timeout` / `heartbeat_seconds` | Per-backend overrides (defaults 10, 1800, 10; global defaults also accepted at top level) |
 
@@ -90,11 +91,49 @@ excludes `config.yml` so it can never bake into the image.
 Per backend there is an in-flight `limit` and one queue per lane. Admission
 order: **chat, then resumed background, then queued background.** A queued
 chat never waits behind background work; while every slot runs preemptable
-background work, a waiting chat preempts one.
+background work, a waiting chat preempts one. And with
+`pause_bg_during_chat` (default on) a *running* chat additionally holds the
+queued-background lane entirely — see the next section.
 
 Requests on the background lane (`/bg/...` or `X-Priority: background`)
 authenticate against `bg_api_key`. While a job waits for a slot, a streaming
 client receives an SSE comment (`: keep-alive`) every `heartbeat_seconds`.
+
+## Pausing background submissions (`pause_bg_during_chat`)
+
+Default `true`, per backend. While at least one **chat** job occupies a slot,
+the scheduler admits nothing from the *new-submission* background queue on that
+backend; the moment no chat is running the queue drains again. There is no
+polling involved — admission rides the scheduler's condition variable, so the
+first queued background job starts as part of the release of the last chat job.
+
+**Why:** an interactive request on a multi-slot engine is latency-bound, not
+throughput-bound. Two background segments sharing the engine with a chat split
+both the KV/batch slots and the token rate, so the chat that could have streamed
+at the engine's full tok/s answers noticeably slower. With the gate, a chat on a
+`limit: 2` engine gets both slots to itself.
+
+What is deliberately **not** paused:
+
+- **Background jobs already generating** keep running. Stopping them needs an
+  engine cancel endpoint (that is `preempt` + `strata_cancel`, below), and a job
+  in flight already holds its slot — pausing it would win the chat nothing it has
+  not already paid for.
+- **The resume queue keeps being admitted.** A resumed segment finishes output
+  the client has already seen part of, so it is not a new background submission;
+  parking it would hold a partial answer for the whole length of the chat that
+  took the slot. This is the decision to revisit if the tradeoff ever changes —
+  it lives in `BackendScheduler._pick()` next to the gate, and flipping it means
+  gating `_resume` there too.
+
+Ordering is otherwise untouched (chat > resume > bg), and a chat is never delayed
+by the pause because the chat queue is always picked first. On a `limit: 1`
+backend the flag is a no-op — a running chat already fills the only slot — and a
+background job is still admitted as soon as no chat runs. Single-slot
+preemptable backends (abyss) keep using cancellation, exactly as before.
+
+Set `pause_bg_during_chat: false` per backend to go back to background work
+filling any free slot beside a chat.
 
 ## Preemption and resume
 
@@ -154,8 +193,9 @@ The page shows:
 - the configured aliases (`alias → backend/model`) and the note that a bare
   model name outside them is a 404;
 - per backend: `base_url`, `limit`, capabilities (cancel / resume / preempt /
-  completions), in-flight vs limit, and the three queue depths (chat,
-  resumed-bg, queued-bg);
+  pause-bg / completions), in-flight vs limit, and the three queue depths (chat,
+  resumed-bg, queued-bg). The pause column shows the setting and reads
+  **paused** while a chat is in flight and new background jobs are being held;
 - live counters — accepted per lane, finished ok / failed upstream /
   abandoned client, preemptions triggered, resumptions started — plus uptime;
 - copy-paste curl examples for a chat and a background request.
@@ -165,8 +205,9 @@ disabled; a small inline script then refreshes the numbers from `/stats`
 every ~5 s. `/stats` answers
 `{version, uptime_seconds, requests: {accepted_chat, accepted_bg, finished_ok,
 failed_upstream, abandoned_client, preemptions, resumptions}, backends: [{name,
-base_url, limit, cancel, resume, preempt, completions, running: [{model, lane,
-preempted, resuming, started}], queues: {chat, resume, bg}}], aliases: {…}}`.
+base_url, limit, cancel, resume, preempt, pause_bg_during_chat, completions,
+running: [{model, lane, preempted, resuming, started}], queues: {chat, resume,
+bg}, bg_paused}], aliases: {…}}`.
 `version` comes from `concierge.__version__`.
 
 **Auth:** `/` and `/stats` sit behind the same bearer middleware as `/v1/*` —
@@ -227,9 +268,14 @@ python -m pytest
 `tests/` runs the router against an in-process fake OpenAI-style upstream:
 discovery merge/caching/stale, alias resolution + listing + unknown-alias 404,
 prefix routing, auth rejection, lane priority, the preempt/cancel/resume seam
-on the same job object, non-streaming clients, the `/v1/completions` 404 and
-its passthrough when `completions: true`, the landing page and `/stats`
-(content, shape, counter movement, queue-depth snapshots, auth).
+on the same job object, the `pause_bg_during_chat` gate (a new background
+submission waits while a chat runs on a multi-slot backend, `false` restores
+the old sharing, a resumed segment is never held, the queued job starts on the
+release rather than on a timer, and a `limit: 1` backend neither deadlocks nor
+lets a chat wait on background work), non-streaming clients, the
+`/v1/completions` 404 and its passthrough when `completions: true`, the landing
+page and `/stats` (content, shape, counter movement, queue-depth snapshots,
+auth).
 
 Renovate is enabled by [`renovate.json`](renovate.json) (house config, same
 extends as trollaus/abyss-image): the `FROM python:3.13.18-slim` tag, the pins

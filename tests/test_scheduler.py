@@ -202,3 +202,115 @@ def test_preempt_disabled_backend_never_preempts():
             await scheduler.stop()
 
     run(scenario())
+
+
+def test_new_background_jobs_wait_while_a_chat_runs():
+    """`pause_bg_during_chat` (on by default) on a multi-slot engine."""
+    async def scenario():
+        backend = make_backend("http://x/v1", limit=2)
+        scheduler = BackendScheduler(backend)
+        await scheduler.start()
+        try:
+            chat = job("chat", backend)
+            chat_task = asyncio.create_task(scheduler.submit(chat))
+            await asyncio.wait_for(chat.admit.wait(), 1)
+            bg = job("bg", backend)
+            bg_task = asyncio.create_task(scheduler.submit(bg))
+            await asyncio.sleep(0.02)
+            # A slot is free, and the bg job still waits: the chat owns the engine.
+            assert not bg.admit.is_set()
+            assert scheduler.snapshot()["bg_paused"] is True
+
+            await scheduler.release(chat)
+            await asyncio.wait_for(bg.admit.wait(), 1)  # woken by the release, not a poll
+            assert scheduler.snapshot()["bg_paused"] is False
+            await scheduler.release(bg)
+            await asyncio.gather(chat_task, bg_task)
+        finally:
+            await scheduler.stop()
+
+    run(scenario())
+
+
+def test_the_pause_holds_new_bg_but_not_a_resumed_segment():
+    """The named decision: a resume finishes work that already started."""
+    async def scenario():
+        backend = make_backend("http://x/v1", limit=2)
+        scheduler = BackendScheduler(backend)
+        await scheduler.start()
+        try:
+            chat = job("chat", backend)
+            chat_task = asyncio.create_task(scheduler.submit(chat))
+            await asyncio.wait_for(chat.admit.wait(), 1)
+            new_bg = job("bg", backend)
+            resumed = job("bg", backend, resuming=True)
+            bg_task = asyncio.create_task(scheduler.submit(new_bg))
+            resume_task = asyncio.create_task(scheduler.submit(resumed))
+            await asyncio.sleep(0.02)
+
+            # The free second slot goes to the resumed segment, never to the new bg job.
+            await asyncio.wait_for(resumed.admit.wait(), 1)
+            assert not new_bg.admit.is_set()
+            assert list(scheduler._bg) == [new_bg]
+
+            await scheduler.release(resumed)
+            await scheduler.release(chat)
+            await asyncio.wait_for(new_bg.admit.wait(), 1)
+            await scheduler.release(new_bg)
+            await asyncio.gather(chat_task, bg_task, resume_task)
+        finally:
+            await scheduler.stop()
+
+    run(scenario())
+
+
+def test_pause_disabled_admits_background_beside_a_chat():
+    async def scenario():
+        backend = make_backend("http://x/v1", limit=2, pause_bg_during_chat=False)
+        scheduler = BackendScheduler(backend)
+        await scheduler.start()
+        try:
+            chat = job("chat", backend)
+            chat_task = asyncio.create_task(scheduler.submit(chat))
+            await asyncio.wait_for(chat.admit.wait(), 1)
+            bg = job("bg", backend)
+            bg_task = asyncio.create_task(scheduler.submit(bg))
+            await asyncio.wait_for(bg.admit.wait(), 1)  # the old behaviour
+            assert scheduler.snapshot()["bg_paused"] is False
+            await scheduler.release(bg)
+            await scheduler.release(chat)
+            await asyncio.gather(chat_task, bg_task)
+        finally:
+            await scheduler.stop()
+
+    run(scenario())
+
+
+def test_single_slot_backend_never_deadlocks_on_the_pause():
+    """limit 1: the gate is a no-op, and bg is still admitted once no chat runs."""
+    async def scenario():
+        backend = make_backend("http://x/v1", limit=1)
+        scheduler = BackendScheduler(backend)
+        await scheduler.start()
+        try:
+            bg_first = job("bg", backend)
+            first_task = asyncio.create_task(scheduler.submit(bg_first))
+            await asyncio.wait_for(bg_first.admit.wait(), 1)
+            chat = job("chat", backend)
+            chat_task = asyncio.create_task(scheduler.submit(chat))
+            await asyncio.sleep(0.02)
+            queued_bg = job("bg", backend)
+            bg_task = asyncio.create_task(scheduler.submit(queued_bg))
+            await asyncio.sleep(0.02)
+            assert not chat.admit.is_set() and not queued_bg.admit.is_set()
+
+            await scheduler.release(bg_first)
+            await asyncio.wait_for(chat.admit.wait(), 1)  # the chat never waits on bg
+            await scheduler.release(chat)
+            await asyncio.wait_for(queued_bg.admit.wait(), 1)
+            await scheduler.release(queued_bg)
+            await asyncio.gather(first_task, chat_task, bg_task)
+        finally:
+            await scheduler.stop()
+
+    run(scenario())
