@@ -450,7 +450,8 @@ def test_landing_page_and_stats_require_the_bearer_token(rig):
 
 
 EXPECTED_BACKEND_KEYS = {"name", "base_url", "limit", "cancel", "resume", "preempt",
-                         "completions", "running", "queues"}
+                         "pause_bg_during_chat", "completions", "running", "queues",
+                         "bg_paused"}
 EXPECTED_REQUEST_KEYS = {"accepted_chat", "accepted_bg", "finished_ok", "failed_upstream",
                          "abandoned_client", "preemptions", "resumptions"}
 
@@ -663,6 +664,156 @@ def test_client_disconnect_midstream_finishes_as_abandoned(rig):
             assert stats["accepted_chat"] == 1
             assert stats["finished_ok"] == 0
             assert stats["failed_upstream"] == 0
+        finally:
+            await r.close()
+
+    run(scenario())
+
+
+TWO_SLOT = dict(limit=2, cancel="none", resume=False, preempt=False)
+
+
+async def stats_backends_of(r) -> dict:
+    response = await r.client.get("/stats", headers=r.headers())
+    return (await response.json())["backends"][0]
+
+
+def stall_chat_task(r) -> "asyncio.Task":
+    """A chat the fake upstream holds open after one token (gate keeps it there)."""
+    return asyncio.create_task(
+        r.client.post("/v1/chat/completions",
+                      json=chat_body(stream=True, x_test_mode="stall"),
+                      headers=r.headers(), timeout=15))
+
+
+def bg_task(r, **overrides):
+    return asyncio.create_task(
+        r.client.post("/bg/v1/chat/completions", json=chat_body(**overrides),
+                      headers=r.headers(BG_KEY), timeout=15))
+
+
+def test_background_submissions_wait_while_a_chat_holds_a_two_slot_backend(rig):
+    """pause_bg_during_chat on (the default): a free slot does not mean a bg slot."""
+    async def scenario():
+        r = rig()
+        await r.start(**TWO_SLOT)
+        try:
+            chat_task = stall_chat_task(r)
+            await asyncio.wait_for(r.fake.produced.wait(), 5)
+            first, second = bg_task(r), bg_task(r)
+
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + 5
+            while len(r.fake.requests) != 1:
+                if loop.time() > deadline:
+                    raise AssertionError(f"bg reached the upstream: {r.fake.requests}")
+                await asyncio.sleep(0.01)
+            # Give the scheduler every chance to admit them anyway.
+            await asyncio.sleep(0.2)
+            assert len(r.fake.requests) == 1, "a new bg job was admitted beside the chat"
+            assert not first.done() and not second.done()
+
+            stats = await stats_backends_of(r)
+            assert stats["pause_bg_during_chat"] is True
+            assert stats["bg_paused"] is True
+            assert stats["queues"] == {"chat": 0, "resume": 0, "bg": 2}
+            assert [j["lane"] for j in stats["running"]] == ["chat"]
+
+            r.fake.gate.set()  # the chat ends; only now may the bg queue drain
+            assert (await asyncio.wait_for(chat_task, 15)).status == 200
+            assert (await asyncio.wait_for(first, 15)).status == 200
+            assert (await asyncio.wait_for(second, 15)).status == 200
+            assert len(r.fake.requests) == 3
+            assert (await stats_backends_of(r))["bg_paused"] is False
+        finally:
+            await r.close()
+
+    run(scenario())
+
+
+def test_pause_bg_during_chat_false_runs_background_alongside_the_chat(rig):
+    """The same two-slot setup with the flag off: the old behaviour."""
+    async def scenario():
+        r = rig()
+        await r.start(pause_bg_during_chat=False, **TWO_SLOT)
+        try:
+            chat_task = stall_chat_task(r)
+            await asyncio.wait_for(r.fake.produced.wait(), 5)
+            first, second = bg_task(r), bg_task(r)
+
+            # Both finish while the chat still holds its slot: two slots in use.
+            # (A streaming client's `post` returns at the prepared headers, so the
+            # task state proves nothing — the scheduler snapshot does.)
+            assert (await asyncio.wait_for(first, 15)).status == 200
+            assert (await asyncio.wait_for(second, 15)).status == 200
+            running = r.router.app["schedulers"]["abyss"].snapshot()["running"]
+            assert [j["lane"] for j in running] == ["chat"]
+            assert len(r.fake.requests) == 3
+
+            stats = await stats_backends_of(r)
+            assert stats["pause_bg_during_chat"] is False
+            assert stats["bg_paused"] is False  # a chat runs, and nothing is held off
+            assert stats["queues"] == {"chat": 0, "resume": 0, "bg": 0}
+
+            r.fake.gate.set()
+            assert (await asyncio.wait_for(chat_task, 15)).status == 200
+        finally:
+            await r.close()
+
+    run(scenario())
+
+
+def test_a_queued_background_job_starts_on_the_release_that_frees_the_chat(rig):
+    """The wake is the scheduler's condition, not a poll tick: no sleep needed."""
+    async def scenario():
+        r = rig()
+        # A long heartbeat so no timer of ours can be blamed for the wake:
+        # `_loop` parks on `_cond.wait()`, so an admission that lands
+        # immediately can only come from the release notification.
+        await r.start(heartbeat_seconds=60.0, **TWO_SLOT)
+        try:
+            chat_task = stall_chat_task(r)
+            await asyncio.wait_for(r.fake.produced.wait(), 5)
+            job = bg_task(r)
+            scheduler = r.router.app["schedulers"]["abyss"]
+            while scheduler.snapshot()["queues"]["bg"] != 1:
+                await asyncio.sleep(0.01)
+            assert scheduler.snapshot()["bg_paused"] is True
+
+            loop = asyncio.get_running_loop()
+            started = loop.time()
+            r.fake.gate.set()
+            response = await asyncio.wait_for(job, 5)
+            assert response.status == 200
+            assert loop.time() - started < 5.0  # far below the 60 s heartbeat
+            await chat_task
+        finally:
+            await r.close()
+
+    run(scenario())
+
+
+def test_single_slot_backend_serialises_a_new_background_job_behind_the_chat(rig):
+    """limit 1 with preemption available: the gate is a no-op, never a deadlock."""
+    async def scenario():
+        r = rig()  # the standard single-slot strata_cancel/preempt fake
+        await r.start()
+        try:
+            chat_task = stall_chat_task(r)
+            await asyncio.wait_for(r.fake.produced.wait(), 5)
+            job = bg_task(r)
+            scheduler = r.router.app["schedulers"]["abyss"]
+            while scheduler.snapshot()["queues"]["bg"] != 1:
+                await asyncio.sleep(0.01)
+            assert scheduler.snapshot()["bg_paused"] is True
+            assert len(scheduler.snapshot()["running"]) == 1
+
+            r.fake.gate.set()
+            assert (await asyncio.wait_for(chat_task, 15)).status == 200
+            # Only now does the queued bg job get its turn, and it still gets it.
+            assert (await asyncio.wait_for(job, 15)).status == 200
+            assert len(r.fake.requests) == 2
+            assert scheduler.snapshot()["queues"] == {"chat": 0, "resume": 0, "bg": 0}
         finally:
             await r.close()
 

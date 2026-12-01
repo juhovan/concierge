@@ -462,8 +462,10 @@ def _stats_payload(app: web.Application) -> dict:
             "cancel": backend.cancel,
             "resume": backend.resume,
             "preempt": backend.preempt,
+            "pause_bg_during_chat": backend.pause_bg_during_chat,
             "completions": backend.completions,
             "running": snap["running"],
+            "bg_paused": snap["bg_paused"],
             "queues": snap["queues"],
         })
     return {

@@ -150,6 +150,7 @@ def make_backend(base_url: str, **overrides) -> Backend:
         completions=False,
         connect_timeout=5,
         read_timeout=10,
+        pause_bg_during_chat=True,
         preempt=True,
         heartbeat_seconds=0.05,
     )

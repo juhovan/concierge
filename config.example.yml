@@ -41,6 +41,12 @@ backends:
     cancel: strata_cancel            # none | strata_cancel
     resume: true                     # re-send after preemption (needs strata_cancel)
     preempt: true                    # false keeps background jobs running
+    pause_bg_during_chat: true       # while a chat runs on this backend, NEW
+                                     # background submissions wait instead of
+                                     # taking a free slot (jobs already running
+                                     # and resumed segments keep going); a no-op
+                                     # at limit: 1, where the chat holds the
+                                     # only slot anyway
     completions: false               # serve legacy /v1/completions for this backend
     # api_key: null                  # sent upstream as Authorization: Bearer …
     # connect_timeout: 10
