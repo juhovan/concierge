@@ -19,8 +19,9 @@ The app is aiohttp, single-file-per-concern, no database. Endpoints:
 | background | `POST /bg/v1/chat/completions` | `/bg/` prefix, or `X-Priority: background` on the normal path |
 
 Both lanes share `GET /v1/models` (and `/bg/v1/models`),
-`POST /v1/completions` (only on backends that set `completions: true`) and
-`GET /healthz` (open, no auth).
+`POST /v1/completions` (only on backends that set `completions: true`),
+`GET /healthz` (open, no auth), and the informational pair `GET /` (landing page)
+plus `GET /stats` (see "Landing page and stats").
 
 ## Model aliases
 
@@ -139,6 +140,40 @@ When a chat needs the last slot on such a backend:
 - Background: if a cancelable job id exists, the router `POST`s the cancel
   endpoint before giving up; without an id there is nothing to cancel.
 
+## Landing page and stats
+
+`GET /` is a self-contained HTML page (stdlib string building — no assets, no
+CDN, no build step) and `GET /stats` is its machine-readable twin. Both are
+informational only: no control surface, nothing on them changes config or
+jobs.
+
+The page shows:
+
+- the endpoint table (`/v1/models`, both completion endpoints, the `/bg/…`
+  background equivalents or `X-Priority: background`, `/healthz`, `/stats`);
+- the configured aliases (`alias → backend/model`) and the note that a bare
+  model name outside them is a 404;
+- per backend: `base_url`, `limit`, capabilities (cancel / resume / preempt /
+  completions), in-flight vs limit, and the three queue depths (chat,
+  resumed-bg, queued-bg);
+- live counters — accepted per lane, finished ok / failed upstream /
+  abandoned client, preemptions triggered, resumptions started — plus uptime;
+- copy-paste curl examples for a chat and a background request.
+
+Everything is rendered server-side, so the page works with JavaScript
+disabled; a small inline script then refreshes the numbers from `/stats`
+every ~5 s. `/stats` answers
+`{version, uptime_seconds, requests: {accepted_chat, accepted_bg, finished_ok,
+failed_upstream, abandoned_client, preemptions, resumptions}, backends: [{name,
+base_url, limit, cancel, resume, preempt, completions, running: [{model, lane,
+preempted, resuming, started}], queues: {chat, resume, bg}}], aliases: {…}}`.
+`version` comes from `concierge.__version__`.
+
+**Auth:** `/` and `/stats` sit behind the same bearer middleware as `/v1/*` —
+only `/healthz` stays open. The nginx site injects concierge's own token for
+browsers, so the page just works at `https://llm.24-7.fi/`, while direct
+container-port access without a token returns 401.
+
 ## Running locally
 
 ```sh
@@ -166,7 +201,7 @@ The deploying role ships no application code — it runs the published image,
 pinned by **tag plus digest** (house convention `v<VERSION>@sha256:...`):
 
 ```yaml
-concierge_image: ghcr.io/juhovan/concierge:v0.1.0@sha256:<digest>
+concierge_image: ghcr.io/juhovan/concierge:v0.2.0@sha256:<digest>
 ```
 
 Release = push a `v<VERSION>` tag: `release.yml` first runs `ci.yml` via
@@ -193,7 +228,8 @@ python -m pytest
 discovery merge/caching/stale, alias resolution + listing + unknown-alias 404,
 prefix routing, auth rejection, lane priority, the preempt/cancel/resume seam
 on the same job object, non-streaming clients, the `/v1/completions` 404 and
-its passthrough when `completions: true`.
+its passthrough when `completions: true`, the landing page and `/stats`
+(content, shape, counter movement, queue-depth snapshots, auth).
 
 Renovate is enabled by [`renovate.json`](renovate.json) (house config, same
 extends as trollaus/abyss-image): the `FROM python:3.13.18-slim` tag, the pins

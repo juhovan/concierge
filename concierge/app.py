@@ -27,11 +27,14 @@ import contextlib
 import hmac
 import json
 import logging
+import time
 
 import aiohttp
 from aiohttp import ClientSession, ClientTimeout, TCPConnector, web
 
+from . import __version__
 from .config import CANCEL_STRATA, Config
+from .landing import COUNTER_KEYS, render_index
 from .scheduler import BackendScheduler, Job
 from .sse import ClientGone, SSEParser, Streamer, role_only
 
@@ -367,7 +370,7 @@ async def _run_segment(job: Job, session: ClientSession, streamer: Streamer | No
 
 
 async def _run_job(job: Job, scheduler: BackendScheduler, session: ClientSession,
-                   streamer: Streamer | None) -> None:
+                   streamer: Streamer | None, counters: dict[str, int]) -> None:
     resuming = False
     while True:
         job.resuming = resuming
@@ -384,6 +387,7 @@ async def _run_job(job: Job, scheduler: BackendScheduler, session: ClientSession
             job.preempted = False
             job.preempt.clear()
             resuming = True
+            counters["resumptions"] += 1  # this submit re-runs the preempted segment
             continue
         return
 
@@ -413,6 +417,66 @@ def _final_json(job: Job) -> web.Response:
 async def handle_health(request: web.Request) -> web.Response:
     config: Config = request.app["config"]
     return web.json_response({"status": "ok", "backends": sorted(config.backends)})
+
+
+def _uptime(app: web.Application) -> float:
+    return time.monotonic() - app["started"]
+
+
+def _counters(app: web.Application) -> dict[str, int]:
+    """App counters plus the scheduler-summed preemptions, in display order."""
+    preempt = sum(s.preemptions for s in app["schedulers"].values())
+    return {key: preempt if key == "preemptions" else app["counters"][key]
+            for key in COUNTER_KEYS}
+
+
+def _count_finished(counters: dict[str, int], job: Job) -> None:
+    # Mutually exclusive: an upstream error whose client vanished mid-error-write
+    # is an abandoned client, not (also) an upstream failure.
+    if job.abandoned:
+        counters["abandoned_client"] += 1
+    elif job.error is not None:
+        counters["failed_upstream"] += 1
+    else:
+        counters["finished_ok"] += 1
+
+
+async def handle_index(request: web.Request) -> web.Response:
+    app = request.app
+    page = render_index(app["config"], app["schedulers"], _counters(app), _uptime(app))
+    return web.Response(text=page, content_type="text/html", charset="utf-8")
+
+
+def _stats_payload(app: web.Application) -> dict:
+    """Machine-readable twin of the landing page."""
+    config: Config = app["config"]
+    schedulers: dict[str, BackendScheduler] = app["schedulers"]
+    backends = []
+    for name in sorted(config.backends):
+        backend = config.backends[name]
+        snap = schedulers[name].snapshot()
+        backends.append({
+            "name": name,
+            "base_url": backend.base_url,
+            "limit": backend.limit,
+            "cancel": backend.cancel,
+            "resume": backend.resume,
+            "preempt": backend.preempt,
+            "completions": backend.completions,
+            "running": snap["running"],
+            "queues": snap["queues"],
+        })
+    return {
+        "version": __version__,
+        "uptime_seconds": round(_uptime(app), 3),
+        "requests": _counters(app),
+        "backends": backends,
+        "aliases": dict(config.aliases),
+    }
+
+
+async def handle_stats(request: web.Request) -> web.Response:
+    return web.json_response(_stats_payload(request.app))
 
 
 async def handle_models(request: web.Request) -> web.Response:
@@ -454,6 +518,8 @@ async def handle_chat(request: web.Request) -> web.Response:
         upstream_model=upstream_model,
         session_header=request.headers.get("X-Claude-Code-Session-Id"),
     )
+    counters: dict[str, int] = request.app["counters"]
+    counters["accepted_" + job.lane] += 1  # accepted: it passed validation and routing
     scheduler = schedulers[backend.name]
     streamer: Streamer | None = None
     response: web.StreamResponse | None = None
@@ -461,7 +527,8 @@ async def handle_chat(request: web.Request) -> web.Response:
         response = web.StreamResponse(status=200, headers=_sse_headers())
         await response.prepare(request)
         streamer = Streamer(response)
-    await _run_job(job, scheduler, session, streamer)
+    await _run_job(job, scheduler, session, streamer, counters)
+    _count_finished(counters, job)
     if response is not None:
         if not job.abandoned and not job.failed_sent:
             with contextlib.suppress(ClientGone):
@@ -502,9 +569,16 @@ async def handle_completions(request: web.Request) -> web.Response:
         upstream_model=upstream_model,
         session_header=request.headers.get("X-Claude-Code-Session-Id"),
     )
+    counters: dict[str, int] = request.app["counters"]
+    counters["accepted_" + job.lane] += 1
     scheduler = schedulers[backend.name]
     await scheduler.submit(job)
     await job.admit.wait()
+    # No preempt/resume path here, so one job is at most one upstream attempt:
+    # outcome defaults to upstream failure (a raised connect/read error is one),
+    # flips on the upstream status, and to abandoned when a stream write proves
+    # the client left.
+    outcome = "failed_upstream"
     try:
         upstream_body = dict(body)
         upstream_body["model"] = upstream_model
@@ -516,6 +590,8 @@ async def handle_completions(request: web.Request) -> web.Response:
         timeout = ClientTimeout(total=None, sock_connect=backend.connect_timeout, sock_read=backend.read_timeout)
         async with session.post(backend.url("/completions"), json=upstream_body,
                                 headers=headers, timeout=timeout) as resp:
+            if resp.status == 200:
+                outcome = "finished_ok"
             if client_stream:
                 response = web.StreamResponse(status=resp.status, headers=_sse_headers())
                 await response.prepare(request)
@@ -523,13 +599,14 @@ async def handle_completions(request: web.Request) -> web.Response:
                     async for data in resp.content.iter_any():
                         await response.write(data)
                 except ConnectionError:
-                    pass
+                    outcome = "abandoned_client"
                 await response.write_eof()
                 return response
             data = await resp.read()
             return web.Response(status=resp.status, body=data,
                                 content_type=resp.content_type or "application/json")
     finally:
+        counters[outcome] += 1
         await scheduler.release(job)
 
 
@@ -546,7 +623,13 @@ async def create_app(config: Config) -> web.Application:
     app["session"] = session
     app["schedulers"] = schedulers
     app["models"] = ModelCache()
+    app["started"] = time.monotonic()
+    # Plain counters, incremented where the event happens; preemptions live on
+    # the schedulers (where preempt.set() fires) and are summed for display.
+    app["counters"] = {key: 0 for key in COUNTER_KEYS if key != "preemptions"}
 
+    app.router.add_get("/", handle_index)
+    app.router.add_get("/stats", handle_stats)
     app.router.add_get("/healthz", handle_health)
     app.router.add_get("/v1/models", handle_models)
     app.router.add_get("/bg/v1/models", handle_models)

@@ -68,6 +68,11 @@ class FakeUpstream:
     async def _chat(self, request: web.Request) -> web.StreamResponse:
         body = await request.json()
         self.requests.append({"body": body, "headers": dict(request.headers)})
+        if body.get("x_test_mode") == "error500":
+            # An engine-side failure: the answer never starts, so nothing here
+            # is cancelable and no job id exists.
+            return web.json_response({"error": {"message": "boom", "type": "server_error"}},
+                                     status=500)
         self._next += 1
         jid = f"job-{self._next}"
         cancelled = asyncio.Event()

@@ -4,6 +4,8 @@ import asyncio
 import dataclasses
 import json
 
+import aiohttp
+
 from conftest import BG_KEY, CHAT_KEY, Rig, run
 
 MESSAGES = [{"role": "user", "content": "hi"}]
@@ -13,6 +15,11 @@ def chat_body(**overrides) -> dict:
     body = {"model": "abyss/fake-model", "messages": MESSAGES, "stream": False}
     body.update(overrides)
     return body
+
+
+async def counters_of(r) -> dict:
+    response = await r.client.get("/stats", headers=r.headers())
+    return (await response.json())["requests"]
 
 
 def test_health_is_open_and_reports_backends(rig):
@@ -398,6 +405,264 @@ def test_preemption_cancels_resumes_and_splices_the_background_stream(rig):
             assert resumed_item["body"]["strata_resume"] is True
             assert resumed_item["body"]["messages"] == MESSAGES + [{"role": "assistant", "content": "A"}]
             assert resumed_item["headers"]["X-Claude-Code-Session-Id"] == "sess-1"
+        finally:
+            await r.close()
+
+    run(scenario())
+
+
+def test_landing_page_lists_endpoints_aliases_and_backends(rig):
+    async def scenario():
+        r = rig()
+        await r.start(config_overrides=dict(ALIAS_CONFIG))
+        try:
+            response = await r.client.get("/", headers=r.headers())
+            assert response.status == 200
+            assert response.content_type == "text/html"
+            page = await response.text()
+            for path in ("/v1/models", "/v1/chat/completions", "/v1/completions",
+                         "/bg/v1/chat/completions", "/healthz", "/stats"):
+                assert path in page
+            assert "architect" in page and "grunt" in page
+            assert "abyss" in page
+        finally:
+            await r.close()
+
+    run(scenario())
+
+
+def test_landing_page_and_stats_require_the_bearer_token(rig):
+    async def scenario():
+        r = rig()
+        await r.start()
+        try:
+            for path in ("/", "/stats"):
+                response = await r.client.get(path)
+                assert response.status == 401
+                response = await r.client.get(path, headers={"Authorization": "Bearer nope"})
+                assert response.status == 401
+                response = await r.client.get(path, headers=r.headers())
+                assert response.status == 200
+        finally:
+            await r.close()
+
+    run(scenario())
+
+
+EXPECTED_BACKEND_KEYS = {"name", "base_url", "limit", "cancel", "resume", "preempt",
+                         "completions", "running", "queues"}
+EXPECTED_REQUEST_KEYS = {"accepted_chat", "accepted_bg", "finished_ok", "failed_upstream",
+                         "abandoned_client", "preemptions", "resumptions"}
+
+
+def test_stats_shape_matches_the_landing_page_contract(rig):
+    async def scenario():
+        r = rig()
+        await r.start(config_overrides=dict(ALIAS_CONFIG))
+        try:
+            response = await r.client.get("/stats", headers=r.headers())
+            assert response.status == 200
+            stats = await response.json()
+            assert set(stats) == {"version", "uptime_seconds", "requests", "backends", "aliases"}
+            assert stats["version"]
+            assert stats["uptime_seconds"] >= 0
+            assert set(stats["requests"]) == EXPECTED_REQUEST_KEYS
+            assert all(isinstance(v, int) for v in stats["requests"].values())
+            assert stats["aliases"] == ALIAS_CONFIG["aliases"]
+            assert len(stats["backends"]) == 1
+            backend = stats["backends"][0]
+            assert set(backend) == EXPECTED_BACKEND_KEYS
+            assert backend["name"] == "abyss" and backend["limit"] == 1
+            assert backend["cancel"] == "strata_cancel"
+            assert backend["running"] == []
+            assert backend["queues"] == {"chat": 0, "resume": 0, "bg": 0}
+        finally:
+            await r.close()
+
+    run(scenario())
+
+
+def test_stats_counters_move_with_requests(rig):
+    async def scenario():
+        r = rig()
+        await r.start()
+        try:
+            async def counters():
+                response = await r.client.get("/stats", headers=r.headers())
+                return (await response.json())["requests"]
+
+            before = await counters()
+            response = await r.client.post("/v1/chat/completions", json=chat_body(),
+                                           headers=r.headers())
+            assert response.status == 200
+            after = await counters()
+            assert after["accepted_chat"] == before["accepted_chat"] + 1
+            assert after["finished_ok"] == before["finished_ok"] + 1
+            assert after["accepted_bg"] == before["accepted_bg"]
+            assert after["preemptions"] == before["preemptions"]
+        finally:
+            await r.close()
+
+    run(scenario())
+
+
+def test_preempted_background_job_counts_one_preemption(rig):
+    """Same fixture as the preempt/resume seam test: counters move exactly once."""
+    async def scenario():
+        r = rig()
+        await r.start()
+        try:
+            async def counters():
+                response = await r.client.get("/stats", headers=r.headers())
+                return (await response.json())["requests"]
+
+            bg_headers = {**r.headers(BG_KEY), "X-Claude-Code-Session-Id": "sess-1"}
+
+            async def background():
+                response = await r.client.post(
+                    "/bg/v1/chat/completions",
+                    json=chat_body(stream=True, x_test_mode="stall"),
+                    headers=bg_headers, timeout=15)
+                return await response.text()
+
+            bg_task = asyncio.create_task(background())
+            await asyncio.wait_for(r.fake.produced.wait(), 5)
+
+            chat = await r.client.post("/v1/chat/completions",
+                                       json=chat_body(), headers=r.headers(), timeout=15)
+            assert chat.status == 200
+            await asyncio.wait_for(bg_task, 15)
+
+            stats = await counters()
+            assert stats["preemptions"] == 1
+            assert stats["resumptions"] == 1
+            assert stats["accepted_chat"] == 1
+            assert stats["accepted_bg"] == 1
+            assert stats["finished_ok"] == 2  # the chat and the spliced background job
+            assert stats["failed_upstream"] == 0
+            assert stats["abandoned_client"] == 0
+        finally:
+            await r.close()
+
+    run(scenario())
+
+
+def test_snapshot_reports_queue_depth_while_the_upstream_is_busy(rig):
+    """A stalled background job holds the only slot; a queued chat stays parked.
+
+    `preempt=False` keeps the preempt/resume dance out of the way so the queue
+    depth is stable while the fake upstream blocks on its gate.
+    """
+    async def scenario():
+        r = rig()
+        await r.start(preempt=False)
+        try:
+            bg_headers = {**r.headers(BG_KEY), "X-Claude-Code-Session-Id": "sess-1"}
+
+            async def background():
+                response = await r.client.post(
+                    "/bg/v1/chat/completions",
+                    json=chat_body(stream=True, x_test_mode="stall"),
+                    headers=bg_headers, timeout=15)
+                return await response.text()
+
+            bg_task = asyncio.create_task(background())
+            await asyncio.wait_for(r.fake.produced.wait(), 5)
+
+            scheduler = r.router.app["schedulers"]["abyss"]
+            # `produced` means the fake wrote token A; concierge flips `started`
+            # only after it reads that chunk, so wait for the scheduler to see it.
+            while not scheduler.snapshot()["running"][0]["started"]:
+                await asyncio.sleep(0.01)
+            snap = scheduler.snapshot()
+            assert len(snap["running"]) == 1
+            assert snap["running"][0]["lane"] == "bg"
+            assert snap["running"][0]["model"] == "abyss/fake-model"
+            assert snap["running"][0]["started"] is True
+            assert snap["queues"] == {"chat": 0, "resume": 0, "bg": 0}
+
+            chat_task = asyncio.create_task(
+                r.client.post("/v1/chat/completions", json=chat_body(),
+                              headers=r.headers(), timeout=15))
+            while scheduler.snapshot()["queues"]["chat"] != 1:
+                await asyncio.sleep(0.01)
+            snap = scheduler.snapshot()
+            assert snap["queues"] == {"chat": 1, "resume": 0, "bg": 0}
+            assert len(snap["running"]) == 1
+
+            r.fake.gate.set()  # the stalled job runs to its end, then the chat runs
+            response = await asyncio.wait_for(chat_task, 15)
+            assert response.status == 200
+            await asyncio.wait_for(bg_task, 15)
+            snap = scheduler.snapshot()
+            assert snap["running"] == []
+            assert snap["queues"] == {"chat": 0, "resume": 0, "bg": 0}
+        finally:
+            await r.close()
+
+    run(scenario())
+
+
+def test_upstream_error_finishes_as_failed_upstream(rig):
+    async def scenario():
+        r = rig()
+        await r.start()
+        try:
+            response = await r.client.post("/v1/chat/completions",
+                                           json=chat_body(x_test_mode="error500"),
+                                           headers=r.headers())
+            assert response.status == 500
+            error = (await response.json())["error"]
+            assert error["message"] == "boom"
+            assert error["type"] == "upstream_error"
+
+            stats = await counters_of(r)
+            assert stats["failed_upstream"] == 1
+            assert stats["finished_ok"] == 0
+            assert stats["abandoned_client"] == 0
+        finally:
+            await r.close()
+
+    run(scenario())
+
+
+def test_client_disconnect_midstream_finishes_as_abandoned(rig):
+    """The stall mode blocks the upstream after one chunk; the client session
+    is closed outright, and the app notices through a failed keep-alive write
+    (ClientGone -> job.abandoned) within heartbeat_seconds.
+
+    Seam in the test, not the app: aiohttp's TestServer forces
+    handler_cancellation=True, which cancels the handler coroutine the moment
+    the connection dies — the notice path production never takes (web.run_app
+    defaults it to False). Flipping the runner back to the production default
+    exercises the real ClientGone path.
+    """
+    async def scenario():
+        r = rig()
+        await r.start()
+        r.router.runner.server.handler_cancellation = False
+        try:
+            async with aiohttp.ClientSession() as sess:
+                response = await sess.post(r.client.make_url("/v1/chat/completions"),
+                                           json=chat_body(stream=True, x_test_mode="stall"),
+                                           headers=r.headers(), timeout=aiohttp.ClientTimeout(total=15))
+                assert response.status == 200
+                first = await response.content.readuntil(b"\n\n")
+                assert first.startswith(b"data: ")
+            # The with-block closed the session: the connection is gone.
+
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + 10
+            while True:
+                stats = await counters_of(r)
+                if stats["abandoned_client"] == 1:
+                    break
+                if loop.time() > deadline:
+                    raise AssertionError("abandoned_client never moved")
+                await asyncio.sleep(0.02)
+            assert stats["accepted_chat"] == 1
+            assert stats["finished_ok"] == 0
+            assert stats["failed_upstream"] == 0
         finally:
             await r.close()
 
