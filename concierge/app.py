@@ -441,9 +441,27 @@ def _count_finished(counters: dict[str, int], job: Job) -> None:
         counters["finished_ok"] += 1
 
 
+def _request_origin(request: web.Request) -> str:
+    """This request's public origin (scheme + host), for the copy-paste URLs.
+
+    aiohttp builds the absolute URL from the Host header, so the host is the
+    one the client addressed — including through the nginx site. The scheme
+    needs `X-Forwarded-Proto`: TLS terminates at the proxy, so the request
+    that reaches concierge is plain http. No X-Forwarded trust beyond that
+    (the only listener is local / the site's proxy), and the value is only
+    ever used as text on a page behind the bearer token.
+    """
+    origin = request.url.origin()
+    proto = request.headers.get("X-Forwarded-Proto", "").split(",")[0].strip().lower()
+    if proto in ("http", "https"):
+        origin = origin.with_scheme(proto)
+    return str(origin)
+
+
 async def handle_index(request: web.Request) -> web.Response:
     app = request.app
-    page = render_index(app["config"], app["schedulers"], _counters(app), _uptime(app))
+    page = render_index(app["config"], app["schedulers"], _counters(app), _uptime(app),
+                        _request_origin(request))
     return web.Response(text=page, content_type="text/html", charset="utf-8")
 
 
