@@ -6,19 +6,19 @@ jobs:
 1. **Stable model aliases** — clients ask for a generic name like
    `architect`; repointing that alias to another backend/model in the config
    changes nothing in the clients.
-2. **Interactive-chat priority** — on slow single-slot local models,
-   interactive chat gets the slot; queued background work can be preempted
-   (engine cancel endpoint) and resumed later, spliced into one continuous
-   client stream.
+2. **Priority admission** — every request carries a level from 1 (highest)
+   to 5 (lowest); on slow single-slot local models the better level gets the
+   slot, and worse work can be preempted (engine cancel endpoint) and resumed
+   later, spliced into one continuous client stream.
 
 The app is aiohttp, single-file-per-concern, no database. Endpoints:
 
-| Lane | Path | Selection |
-|---|---|---|
-| chat | `POST /v1/chat/completions` | `X-Priority` absent or anything but `background` |
-| background | `POST /bg/v1/chat/completions` | `/bg/` prefix, or `X-Priority: background` on the normal path |
+| Path | Priority |
+|---|---|
+| `POST /v1/chat/completions` | `X-Priority` header, else the API key's default |
+| `POST /bg/v1/chat/completions` | the background lane: level 5 |
 
-Both lanes share `GET /v1/models` (and `/bg/v1/models`),
+Both share `GET /v1/models` (and `/bg/v1/models`),
 `POST /v1/completions` (only on backends that set `completions: true`),
 `GET /healthz` (open, no auth), and the informational pair `GET /` (landing page)
 plus `GET /stats` (see "Landing page and stats").
@@ -69,8 +69,10 @@ excludes `config.yml` so it can never bake into the image.
 | Field | Meaning |
 |---|---|
 | `listen`, `port` | Bind address (default `0.0.0.0:8080`) |
-| `chat_api_key` | Bearer token for the chat lane and `/v1/models`; compared with `hmac.compare_digest`, never forwarded upstream |
-| `bg_api_key` | Bearer token for the background lane; defaults to `chat_api_key` |
+| `chat_api_key` | Bearer token of the chat identity (default priority 1); compared with `hmac.compare_digest`, never forwarded upstream |
+| `bg_api_key` | Bearer token of the background identity (priority 5, the `/bg/…` lane); defaults to `chat_api_key` |
+| `priorities` | The exposed levels, a subset of `1..5` (default all five; `[1, 5]` reproduces the old two-lane model) |
+| `api_keys` | Named bearer tokens `{name, key, priority?, origins?}` for per-origin attribution; see "Named keys" |
 | `aliases` | Stable name → `<backend>/<model>` (see above) |
 | `default_backend` | Where a bare model id goes (only reachable when no alias claims it) |
 | `models_cache_seconds` | `/v1/models` discovery cache (default 60; stale data is served when an engine is down) |
@@ -78,62 +80,98 @@ excludes `config.yml` so it can never bake into the image.
 | `backends[].base_url` | API root including `/v1`; `/models`, `/chat/completions`, `/completions`, `/strata/cancel` are appended |
 | `backends[].api_key` | Sent upstream as `Authorization: Bearer …`; omit for a key-less engine |
 | `backends[].host_header` | `Host` header sent upstream instead of the URL host (engines behind DNS-rebinding protection) |
-| `backends[].limit` | Concurrent upstream requests admitted to this backend |
+| `backends[].limit` | Concurrent upstream requests admitted to this backend, **shared across all priorities** |
 | `backends[].cancel` | `strata_cancel` enables `POST /v1/strata/cancel`; `none` is queue-only |
 | `backends[].resume` | Re-send after preemption; requires `strata_cancel` |
-| `backends[].preempt` | Defaults to `cancel == strata_cancel`; set `false` to keep background jobs running |
-| `backends[].pause_bg_during_chat` | Default `true`: hold *new* background submissions while a chat is in flight on this backend (see "Pausing background submissions") |
+| `backends[].preempt` | Defaults to `cancel == strata_cancel`; set `false` to keep running jobs untouched |
+| `backends[].pause_bg_during_chat` | Default `true`: while a job runs, hold *new* submissions at strictly worse priorities (see "The priority pause") |
 | `backends[].completions` | Serve legacy `/v1/completions` for this backend |
 | `backends[].connect_timeout` / `read_timeout` / `heartbeat_seconds` | Per-backend overrides (defaults 10, 1800, 10; global defaults also accepted at top level) |
+## Priorities
 
-## Lanes
+Every request resolves to one level from 1 (highest) to `MAX_PRIORITY` = 5,
+first match:
 
-Per backend there is an in-flight `limit` and one queue per lane. Admission
-order: **chat, then resumed background, then queued background.** A queued
-chat never waits behind background work; while every slot runs preemptable
-background work, a waiting chat preempts one. And with
-`pause_bg_during_chat` (default on) a *running* chat additionally holds the
-queued-background lane entirely — see the next section.
+1. **`X-Priority` header** — `1`..`5`, or the legacy lane names `chat` (→ 1)
+   and `background` (→ 5). Malformed (`foo`, `0`, `9`) is a **400**, but only
+   after auth succeeded (a wrong token still answers 401 first).
+2. **The `/bg/…` paths** — the background lane, level 5 (and the legacy
+   `X-Priority: background` on a completion path selects the lane too).
+3. **The key's default** — a named key's configured `priority`, else the
+   implicit `chat` identity's 1 / `bg` identity's 5.
 
-Requests on the background lane (`/bg/...` or `X-Priority: background`)
-authenticate against `bg_api_key`. While a job waits for a slot, a streaming
-client receives an SSE comment (`: keep-alive`) every `heartbeat_seconds`.
+Per backend there is an in-flight `limit` (shared across levels) and one
+queue per exposed level. Admission is **strictly by level**: a queued p=1
+never waits behind any worse work, a queued p=2 never behind p=3..5. The
+resumed queue sits directly below the top level — a resumed segment
+continues an answer the client has already seen part of, so it is not a new
+submission (order: p1, resumed, p2 … p5). While every slot runs worse
+work and a not-held better-priority job waits, the scheduler preempts
+**every** running strictly-worse job on a cancel-capable backend (the old
+"cancel all background for a chat", generalized).
 
-## Pausing background submissions (`pause_bg_during_chat`)
+The **lane** (`chat`/`bg`) survives as the preempt/resume registration axis:
+lane `bg` is what makes the router send `strata_resume: true` upstream. It is
+selected by the `/bg/` prefix or the literal `X-Priority: background` —
+`X-Priority: 5` sets the level but keeps the request on the chat lane.
 
-Default `true`, per backend. While at least one **chat** job occupies a slot,
-the scheduler admits nothing from the *new-submission* background queue on that
-backend; the moment no chat is running the queue drains again. There is no
-polling involved — admission rides the scheduler's condition variable, so the
-first queued background job starts as part of the release of the last chat job.
+While a job waits for a slot, a streaming client receives an SSE comment
+(`: keep-alive`) every `heartbeat_seconds`.
+
+## The priority pause (`pause_bg_during_chat`)
+
+Default `true`, per backend. While a job occupies a slot, the scheduler holds
+every **new submission at a strictly worse level** than the best running
+(non-resumed) job: while a p=2 runs, nothing from p=3..5 is admitted; the
+moment no job above a level runs, that level's queue drains again. There is
+no polling involved — admission rides the scheduler's condition variable, so
+the first queued job starts as part of the release of the last running one.
 
 **Why:** an interactive request on a multi-slot engine is latency-bound, not
-throughput-bound. Two background segments sharing the engine with a chat split
-both the KV/batch slots and the token rate, so the chat that could have streamed
-at the engine's full tok/s answers noticeably slower. With the gate, a chat on a
-`limit: 2` engine gets both slots to itself.
+throughput-bound. Two worse-level segments sharing the engine with a better
+one split both the KV/batch slots and the token rate, so the request that
+could have streamed at the engine's full tok/s answers noticeably slower.
+With the gate, a p=1 job on a `limit: 2` engine gets both slots to itself.
 
 What is deliberately **not** paused:
 
-- **Background jobs already generating** keep running. Stopping them needs an
-  engine cancel endpoint (that is `preempt` + `strata_cancel`, below), and a job
-  in flight already holds its slot — pausing it would win the chat nothing it has
-  not already paid for.
-- **The resume queue keeps being admitted.** A resumed segment finishes output
-  the client has already seen part of, so it is not a new background submission;
-  parking it would hold a partial answer for the whole length of the chat that
-  took the slot. This is the decision to revisit if the tradeoff ever changes —
-  it lives in `BackendScheduler._pick()` next to the gate, and flipping it means
-  gating `_resume` there too.
+- **Jobs already generating** keep running, whatever their level. Stopping
+  them needs an engine cancel endpoint (that is `preempt` + `strata_cancel`,
+  below), and a job in flight already holds its slot — pausing it would win
+  the better job nothing it has not already paid for.
+- **The resume queue keeps being admitted.** A resumed segment finishes
+  output the client has already seen part of, so it is not a new submission;
+  parking it would hold a partial answer for the whole length of the better
+  job that took the slot. This is the decision to revisit if the tradeoff
+  ever changes — it lives in `BackendScheduler._pick()` next to the gate,
+  and flipping it means gating `_resume` there too.
 
-Ordering is otherwise untouched (chat > resume > bg), and a chat is never delayed
-by the pause because the chat queue is always picked first. On a `limit: 1`
-backend the flag is a no-op — a running chat already fills the only slot — and a
-background job is still admitted as soon as no chat runs. Single-slot
+Ordering is otherwise strict by level, and the best running level is never
+delayed by the pause — the gate only holds *worse* levels, never equal or
+better, and a better queue is always picked first. On a `limit: 1` backend
+the flag is a no-op — a running job already fills the only slot — and worse
+work is still admitted as soon as nothing better runs. Single-slot
 preemptable backends (abyss) keep using cancellation, exactly as before.
 
-Set `pause_bg_during_chat: false` per backend to go back to background work
-filling any free slot beside a chat.
+Set `pause_bg_during_chat: false` per backend to let worse-priority work
+fill any free slot beside a better one.
+
+## Named keys (`api_keys`)
+
+`api_keys` is a list of `{name, key, priority?, origins?}` entries (defaults:
+`priority: 3` — which must be one of the exposed levels — and an empty
+free-text `origins`). Each named token authenticates on **any** path (they
+are identities, not lane guards) and its `name` then carries per-key
+`in_flight` / `queued` / `accepted` counters in `/stats` and on the landing
+page, so an operator can see which origin is loading the engines. Only names
+are ever displayed — a key value appears nowhere in stats, errors, logs or
+the landing page.
+
+Back-compat: with `api_keys` unset the old rule is kept exactly — the chat
+token is accepted only on non-`/bg` paths and the bg token only on `/bg/…`
+(`X-Priority: background` included); with named keys configured, those two
+shared tokens keep working as plain identities with default priorities 1
+and 5, on any path.
 
 ## Preemption and resume
 
@@ -142,12 +180,12 @@ client: a non-streaming request has no cancel path. For the background lane on
 a `resume` backend it also sends `strata_resume: true`, which makes the engine
 (Strata/abyss) register the answer with a cancelable job id.
 
-When a chat needs the last slot on such a backend:
+When a better-priority job needs a full slot on such a backend:
 
 1. The router `POST`s `{"id": "<jid>"}` to `/v1/strata/cancel`; the engine
    stops at the next token.
 2. The router stops reading the upstream stream and releases the slot.
-3. The chat runs.
+3. The better-priority job runs.
 4. The router re-sends the **original** request with the partial assistant
    turn appended (`content` and, when present, `reasoning_content`) and
    `strata_resume: true`, then forwards the new deltas into the same client
@@ -156,14 +194,14 @@ When a chat needs the last slot on such a backend:
 
 **Limits — read these before trusting preemption:**
 
-- It **arms only after the background segment's first SSE chunk**, because the
-  cancel id comes from that chunk. A chat arriving during a long prefill waits
-  for the whole prefill before the slot frees.
+- It **arms only after the victim segment's first SSE chunk**, because the
+  cancel id comes from that chunk. A better-priority request arriving during
+  a long prefill waits for the whole prefill before the slot frees.
 - It works **only on backends with `cancel: strata_cancel` support** (and
-  `resume: true`). Elsewhere background work simply queues (`limit`), never
+  `resume: true`). Elsewhere worse work simply queues (`limit`), never
   preempted.
-- A background job that already emitted a **tool call** is not preempted: a
-  partial tool call cannot be replayed.
+- A job that already emitted a **tool call** is not preempted: a partial
+  tool call cannot be replayed.
 - The engine has no assistant-prefix/continue flag: the resumed generation is
   a **new assistant turn continuing the answer**, not a token-exact
   continuation of the interrupted sample. The seam is exact for tokens already
@@ -203,21 +241,27 @@ The page shows:
 - the configured aliases (`alias → backend/model`) and the note that a bare
   model name outside them is a 404;
 - per backend: `base_url`, `limit`, capabilities (cancel / resume / preempt /
-  pause-bg / completions), in-flight vs limit, and the three queue depths (chat,
-  resumed-bg, queued-bg). The pause column shows the setting and reads
-  **paused** while a chat is in flight and new background jobs are being held;
-- live counters — accepted per lane, finished ok / failed upstream /
-  abandoned client, preemptions triggered, resumptions started — plus uptime;
+  pause-bg / completions), in-flight vs limit, the resumed queue depth, and
+  an in-flight / queued row per exposed priority; the pause column shows the
+  setting and reads **paused** while running work holds worse-priority
+  submissions;
+- per named key (and the implicit `chat`/`bg` identities): in-flight, queued
+  and accepted requests — names only, never key values;
+- live counters — accepted per lane and per level, finished ok / failed
+  upstream / abandoned client, preemptions triggered, resumptions started —
+  plus uptime;
 - copy-paste curl examples for a chat and a background request.
 
 Everything is rendered server-side, so the page works with JavaScript
 disabled; a small inline script then refreshes the numbers from `/stats`
 every ~5 s. `/stats` answers
-`{version, uptime_seconds, requests: {accepted_chat, accepted_bg, finished_ok,
-failed_upstream, abandoned_client, preemptions, resumptions}, backends: [{name,
-base_url, limit, cancel, resume, preempt, pause_bg_during_chat, completions,
-running: [{model, lane, preempted, resuming, started}], queues: {chat, resume,
-bg}, bg_paused}], aliases: {…}}`.
+`{version, uptime_seconds, requests: {accepted_chat, accepted_bg,
+accepted_p1..accepted_p5, finished_ok, failed_upstream, abandoned_client,
+preemptions, resumptions}, by_priority: {"<level>": {in_flight, queued}},
+by_key: {name: {in_flight, queued, accepted}}, backends: [{name, base_url,
+limit, cancel, resume, preempt, pause_bg_during_chat, completions,
+running: [{model, lane, priority, key, preempted, resuming, started}],
+queues: {resume}, by_priority: {…}, by_key: {…}, bg_paused}], aliases: {…}}`.
 `version` comes from `concierge.__version__`.
 
 **Auth:** `/` and `/stats` sit behind the same bearer middleware as `/v1/*` —
@@ -277,15 +321,18 @@ python -m pytest
 
 `tests/` runs the router against an in-process fake OpenAI-style upstream:
 discovery merge/caching/stale, alias resolution + listing + unknown-alias 404,
-prefix routing, auth rejection, lane priority, the preempt/cancel/resume seam
-on the same job object, the `pause_bg_during_chat` gate (a new background
-submission waits while a chat runs on a multi-slot backend, `false` restores
-the old sharing, a resumed segment is never held, the queued job starts on the
-release rather than on a timer, and a `limit: 1` backend neither deadlocks nor
-lets a chat wait on background work), non-streaming clients, the
-`/v1/completions` 404 and its passthrough when `completions: true`, the landing
-page and `/stats` (content, shape, counter movement, queue-depth snapshots,
-auth).
+prefix routing, auth rejection (shared lane tokens and named keys), priority
+resolution (header/path/key default, snapping to exposed levels, malformed
+header 400 after auth), strict level admission and the pause gate (a new
+worse-priority submission waits while a better job runs on a multi-slot
+backend, `false` restores free sharing, a resumed segment is never held, the
+queued job starts on the release rather than on a timer, and a `limit: 1`
+backend neither deadlocks nor lets a better job wait on worse work),
+preemption of every running worse level for a waiting better one
+(cancel/resume seam on the same job object), non-streaming clients, the
+`/v1/completions` 404 and its passthrough when `completions: true`, the
+landing page and `/stats` (content, shape, per-priority and per-key stats,
+counter movement, queue-depth snapshots, auth, no key-value leakage).
 
 Renovate is enabled by [`renovate.json`](renovate.json) (house config, same
 extends as trollaus/abyss-image): the `FROM python:3.13.18-slim` tag, the pins

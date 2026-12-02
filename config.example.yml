@@ -8,11 +8,31 @@
 listen: 0.0.0.0
 port: 8080
 
-# Bearer tokens the router validates in constant time. `bg_api_key` defaults
-# to `chat_api_key`; a distinct value makes the background lane reachable only
-# where `/bg/...` (or `X-Priority: background`) can be called directly.
+# Bearer tokens the router validates in constant time. They stay two
+# identities: chat_api_key's default priority is 1, bg_api_key's is 5 and it
+# owns the /bg/... lane (also reachable via `X-Priority: background`). While
+# `api_keys` below is unset, each token is accepted only on its lane's paths
+# — exactly the pre-priority behaviour.
 chat_api_key: "change-me"
 # bg_api_key: "change-me-too"
+
+# The exposed priority levels: 1 (highest) .. 5 (lowest). A request resolves
+# to a level by the X-Priority header (1..5, or the legacy words `chat` -> 1
+# and `background` -> 5), else the /bg/ path (level 5), else the key's
+# default priority. Requests at an unlisted level snap to the nearest
+# exposed level. Default: all five; [1, 5] is the old two-lane model.
+priorities: [1, 2, 3, 4, 5]
+
+# Named bearer tokens for per-origin attribution. Each authenticates on any
+# path; its `name` carries in-flight / queued / accepted counters in /stats
+# and on the landing page (names only — a key value is never displayed).
+# `priority` defaults to 3 and must be an exposed level; `origins` is free
+# text for whoever holds the token. Names and key values must be unique.
+api_keys:
+  - name: build-box
+    key: "change-me-three"
+    priority: 4
+    origins: nightly indexing job on the build box
 
 # Where `/v1/models` discovery results are cached, in seconds.
 models_cache_seconds: 60
@@ -41,12 +61,12 @@ backends:
     cancel: strata_cancel            # none | strata_cancel
     resume: true                     # re-send after preemption (needs strata_cancel)
     preempt: true                    # false keeps background jobs running
-    pause_bg_during_chat: true       # while a chat runs on this backend, NEW
-                                     # background submissions wait instead of
-                                     # taking a free slot (jobs already running
-                                     # and resumed segments keep going); a no-op
-                                     # at limit: 1, where the chat holds the
-                                     # only slot anyway
+    pause_bg_during_chat: true       # while a better-priority job runs on
+                                     # this backend, NEW worse-priority
+                                     # submissions wait instead of taking a
+                                     # free slot (jobs already running and
+                                     # resumed segments keep going); a no-op
+                                     # at limit: 1, where the slot is full
     completions: false               # serve legacy /v1/completions for this backend
     # api_key: null                  # sent upstream as Authorization: Bearer …
     # connect_timeout: 10

@@ -86,6 +86,8 @@ _SCRIPT = """
       }).catch(function () {});
     });
   }
+  function cell(v) { var td = document.createElement("td"); td.className = "num";
+                     td.textContent = v; return td; }
   function tick() {
     fetch("stats", { headers: { "Accept": "application/json" } })
       .then(function (r) { return r.ok ? r.json() : null; })
@@ -95,11 +97,26 @@ _SCRIPT = """
         for (var k in s.requests) put("c-" + k.replace(/_/g, "-"), s.requests[k]);
         s.backends.forEach(function (b, i) {
           put("b" + i + "-running", b.running.length + " / " + b.limit);
-          put("b" + i + "-q-chat", b.queues.chat);
-          put("b" + i + "-q-resume", b.queues.resume);
-          put("b" + i + "-q-bg", b.queues.bg);
+          put("b" + i + "-resume", b.queues.resume);
           put("b" + i + "-pause", b.bg_paused ? "paused" : (b.pause_bg_during_chat ? "yes" : "no"));
+          for (var level in (b.by_priority || {})) {
+            var e = b.by_priority[level];
+            put("b" + i + "-p" + level + "-in", e.in_flight);
+            put("b" + i + "-p" + level + "-q", e.queued);
+          }
         });
+        var keys = document.getElementById("keys-body");
+        if (keys) {
+          keys.textContent = "";
+          Object.keys(s.by_key || {}).sort().forEach(function (name) {
+            var k = s.by_key[name], tr = document.createElement("tr");
+            tr.appendChild(cell(name));
+            tr.appendChild(cell(k.in_flight));
+            tr.appendChild(cell(k.queued));
+            tr.appendChild(cell(k.accepted));
+            keys.appendChild(tr);
+          });
+        }
       })
       .catch(function () {});
   }
@@ -157,7 +174,9 @@ def _endpoints() -> str:
         f"<tr><td>{method}</td><td><code>{_e(path)}</code></td><td>{_e(what)}</td></tr>"
         for method, path, what in ENDPOINTS)
     return ("<table><tr><th></th><th>Path</th><th>What</th></tr>" + rows + "</table>"
-            '<p class="mut">Background lane: the same paths under <code>/bg/…</code> — '
+            '<p class="mut">Priority: a level <code>1</code>–<code>5</code> (1 = highest), '
+            "from <code>X-Priority</code>, the default of the API key used, or the "
+            "background lane: the same paths under <code>/bg/…</code> (level 5) — "
             "<code>/bg/v1/models</code>, <code>/bg/v1/chat/completions</code>, "
             "<code>/bg/v1/completions</code> — or <code>X-Priority: background</code> on "
             "the normal paths. Every endpoint except <code>/healthz</code> needs "
@@ -166,35 +185,38 @@ def _endpoints() -> str:
 def _directions(config: Config, origin: str) -> str:
     """One fenced, paste-ready directions block for a coding agent's config.
 
-    Built from the live config — the two lanes, the real alias table, working
-    examples — plus the origin of the request being answered, so what is copied
-    works as-is on the deployed site or on a dev port. It NEVER contains a key
-    value: only the `$LLM_TOKEN` placeholder. Operator input (alias names and
-    targets) is escaped like everything else on the page, and control
-    characters in it are spelled out (`_flat`) so no name can add a line to a
-    block that agents read and copy line by line.
+    Built from the live config — the priority levels, the real alias table,
+    working examples — plus the origin of the request being answered, so what
+    is copied works as-is on the deployed site or on a dev port. It NEVER
+    contains a key value: only the `$LLM_TOKEN` placeholder. Operator input
+    (alias names and targets) is escaped like everything else on the page, and
+    control characters in it are spelled out (`_flat`) so no name can add a
+    line to a block that agents read and copy line by line.
     """
+    levels = ", ".join(str(level) for level in config.priorities)
     lines = [
         "# concierge - one OpenAI-compatible endpoint for the local engines.",
-        f"#   interactive lane: {origin}/v1      (preempts background work where supported)",
-        f"#   background lane:  {origin}/bg/v1   (or header X-Priority: background)",
+        f"#   priority: 1 (highest) .. 5 (lowest); exposed levels: {levels}",
+        f"#   set it with the X-Priority header, or the background lane:",
+        f"#   background lane:  {origin}/bg/v1   (level 5; also header X-Priority: background)",
         "# Authenticate: Authorization: Bearer <your token>  (never the router's own key)",
         "#",
     ]
-    # The lane promise, told straight: only a cancel-capable, preempt-enabled
-    # backend interrupts a running background segment; elsewhere a chat still
-    # goes first but waits for the next free slot.
+    # The priority promise, told straight: only a cancel-capable,
+    # preempt-enabled backend interrupts a running lower-priority segment;
+    # elsewhere a better-priority request still goes first but waits for the
+    # next free slot.
     cancelable = sorted(_flat(name) for name, backend in config.backends.items()
                         if backend.can_cancel and backend.preempt)
     if cancelable:
         lines += [
-            "# A chat preempts running background work on the engines that can cancel",
-            f"#   ({', '.join(cancelable)}); elsewhere background work only queues.",
+            "# A better-priority request preempts running worse-priority work on the",
+            f"#   engines that can cancel ({', '.join(cancelable)}); elsewhere it only queues.",
         ]
     else:
         lines += [
-            "# No cancel-capable engine here, so running background work is never",
-            "#   interrupted: a chat still goes first, but only for the next free slot.",
+            "# No cancel-capable engine here, so running work is never interrupted:",
+            "#   a better-priority request still goes first, but only for the next slot.",
         ]
     lines.append("#")
     if config.aliases:
@@ -221,6 +243,7 @@ def _directions(config: Config, origin: str) -> str:
         f'#   curl -s {origin}/v1/models -H "Authorization: Bearer $LLM_TOKEN"',
         f"#   curl -s {origin}/v1/chat/completions \\",
         '#     -H "Authorization: Bearer $LLM_TOKEN" -H "Content-Type: application/json" \\',
+        "#     -H \"X-Priority: 1\" \\",
         f"#     -d {_json_arg(payload)}",
         "#",
         "# Python (openai SDK):",
@@ -252,8 +275,9 @@ def _backends(config: Config, schedulers: dict[str, BackendScheduler]) -> str:
     for i, name in enumerate(sorted(config.backends)):
         backend = config.backends[name]
         snap = schedulers[name].snapshot()
-        # The flag, but "paused" while the gate is actually holding bg back —
-        # the live state is what tells the operator the feature is working.
+        # The flag, but "paused" while the gate is actually holding lower
+        # levels back — the live state is what tells the operator the feature
+        # is working.
         pause_cell = "paused" if snap["bg_paused"] else _cap(backend.pause_bg_during_chat)
         rows.append(
             "<tr>"
@@ -266,20 +290,70 @@ def _backends(config: Config, schedulers: dict[str, BackendScheduler]) -> str:
             f'<td id="b{i}-pause">{pause_cell}</td>'
             f"<td>{_cap(backend.completions)}</td>"
             f'<td class="num" id="b{i}-running">{len(snap["running"])} / {backend.limit}</td>'
-            f'<td class="num" id="b{i}-q-chat">{snap["queues"]["chat"]}</td>'
-            f'<td class="num" id="b{i}-q-resume">{snap["queues"]["resume"]}</td>'
-            f'<td class="num" id="b{i}-q-bg">{snap["queues"]["bg"]}</td>'
+            f'<td class="num" id="b{i}-resume">{snap["queues"]["resume"]}</td>'
             "</tr>")
     return ("<table><tr><th>Backend</th><th>Base URL</th><th>Limit</th><th>Cancel</th>"
-            "<th>Resume</th><th>Preempt</th><th>Pause bg</th><th>Completions</th>"
-            "<th>In-flight</th>"
-            "<th>Chat queue</th><th>Resumed-bg queue</th><th>Queued-bg queue</th></tr>"
+            "<th>Resume</th><th>Preempt</th><th>Pause lower</th><th>Completions</th>"
+            "<th>In-flight</th><th>Resumed queue</th></tr>"
             + "".join(rows) + "</table>"
-            '<p class="mut">Resumed-bg: background jobs preempted for a chat, waiting for '
-            "their slot back; queued-bg: background jobs never started. "
-            "<i>Pause bg</i> is the <code>pause_bg_during_chat</code> setting; it reads "
-            "<b>paused</b> while a chat is in flight and new background jobs are held off "
-            "(a job already generating keeps running, and so do resumed segments).</p>")
+            '<p class="mut">Resumed queue: jobs preempted mid-answer, waiting for their '
+            "slot back (their per-level live count keeps the priority they came with). "
+            "<i>Pause lower</i> is the <code>pause_bg_during_chat</code> setting; it reads "
+            "<b>paused</b> while a running job holds back <i>new</i> submissions at strictly "
+            "lower priorities (already-running jobs and resumed segments keep going).</p>")
+
+
+_ZERO = {"in_flight": 0, "queued": 0}
+
+
+def _priorities(config: Config, schedulers: dict[str, BackendScheduler]) -> str:
+    """Per-backend in-flight / queued for every exposed priority level, plus
+    the global rollup — the live view of the admission queues."""
+    head = "".join(f"<th>p{_e(level)}</th>" for level in config.priorities)
+    body = []
+    for i, name in enumerate(sorted(config.backends)):
+        snap = schedulers[name].snapshot()
+        cells = []
+        for level in config.priorities:
+            entry = snap["by_priority"].get(str(level), {"in_flight": 0, "queued": 0})
+            cells.append(f'<td class="num"><span id="b{i}-p{level}-in">{entry["in_flight"]}</span>'
+                         f' / <span id="b{i}-p{level}-q">{entry["queued"]}</span></td>')
+        body.append(f"<tr><td><b>{_e(name)}</b></td>" + "".join(cells) + "</tr>")
+    totals: dict[str, dict[str, int]] = {}
+    for snap in (schedulers[name].snapshot() for name in sorted(config.backends)):
+        for level, entry in snap["by_priority"].items():
+            acc = totals.setdefault(level, {"in_flight": 0, "queued": 0})
+            acc["in_flight"] += entry["in_flight"]
+            acc["queued"] += entry["queued"]
+    total_cells = "".join(
+        f'<td class="num">{totals.get(str(level), _ZERO)["in_flight"]}'
+        f' / {totals.get(str(level), _ZERO)["queued"]}</td>'
+        for level in config.priorities)
+    rows = "".join(body) + f'<tr><td><b>all</b></td>{total_cells}</tr>'
+    return ("<table><tr><th></th>" + head + "</tr>" + rows + "</table>"
+            '<p class="mut">in-flight / queued per priority level, 1 = highest. A '
+            "request's level comes from <code>X-Priority</code>, the <code>/bg/…</code> "
+            "lane (5), or the API key's default.</p>")
+
+
+def _keys(by_key: dict[str, dict[str, int]]) -> str:
+    """Attribution rows for the named keys (and the implicit chat/bg
+    identities): name only, never a key value — and hostile names are escaped
+    like everything else."""
+    if not by_key:
+        return ('<p class="mut">No traffic attributed to a key yet.</p>')
+    rows = "".join(
+        f'<tr><td><code>{_e(name)}</code></td>'
+        f'<td class="num">{entry["in_flight"]}</td>'
+        f'<td class="num">{entry["queued"]}</td>'
+        f'<td class="num">{entry["accepted"]}</td></tr>'
+        for name, entry in sorted(by_key.items()))
+    return ('<table id="keys"><tr><th>Key name</th><th>In-flight</th><th>Queued</th>'
+            "<th>Accepted</th></tr>"
+            f'<tbody id="keys-body">{rows}</tbody></table>'
+            '<p class="mut">Requests attributed to the API key that authenticated them '
+            "— behind a shared proxy token the key name is the only reliable origin. "
+            "Key values are never shown.</p>")
 
 
 def _requests(counters: dict[str, int], uptime_seconds: float) -> str:
@@ -307,7 +381,8 @@ def _curl(config: Config) -> str:
           '  <span class="origin"></span>/bg/v1/chat/completions \\\n'
           f"  -d {_e(payload)}")
     return ("<pre><code>" + chat + "</code></pre>"
-            '<p class="mut">Background job (yields the slot to chat, resumes after):</p>'
+            '<p class="mut">Background job (priority 5; yields the slot to better-priority '
+            "work, resumes after):</p>"
             "<pre><code>" + bg + "</code></pre>"
             '<p class="mut">Paths are relative to this site — the script above fills in '
             "the full origin; replace <code>$CONCIERGE_API_KEY</code> / "
@@ -315,7 +390,8 @@ def _curl(config: Config) -> str:
 
 
 def render_index(config: Config, schedulers: dict[str, BackendScheduler],
-                 counters: dict[str, int], uptime_seconds: float, origin: str) -> str:
+                 counters: dict[str, int], uptime_seconds: float, origin: str,
+                 by_key: dict[str, dict[str, int]] | None = None) -> str:
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -327,8 +403,9 @@ def render_index(config: Config, schedulers: dict[str, BackendScheduler],
 <body>
 <h1>concierge <span class="ver">v{_e(__version__)}</span></h1>
 <p class="mut">An OpenAI-compatible front door in front of local LLM engines: stable
-model aliases, and interactive chat that gets the slot — background work is preempted
-and resumed, spliced into one continuous stream.</p>
+model aliases, and priority admission (1 = highest .. 5 = lowest) — lower-priority
+work is preempted and resumed, spliced into one continuous stream, on engines that
+can cancel.</p>
 <h2>Endpoints</h2>
 {_endpoints()}
 <h2>Use from an agent</h2>
@@ -337,6 +414,10 @@ and resumed, spliced into one continuous stream.</p>
 {_aliases(config)}
 <h2>Backends</h2>
 {_backends(config, schedulers)}
+<h2>Priorities</h2>
+{_priorities(config, schedulers)}
+<h2>Keys</h2>
+{_keys(by_key or {})}
 <h2>Requests</h2>
 {_requests(counters, uptime_seconds)}
 <h2>Try it</h2>
