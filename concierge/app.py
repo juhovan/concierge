@@ -41,6 +41,7 @@ import contextlib
 import hmac
 import json
 import logging
+import re
 import time
 
 import aiohttp
@@ -138,6 +139,19 @@ def _identity(config: Config, token: str) -> ApiKey | None:
         return ApiKey(name="bg", key=config.bg_api_key, priority=BG_IDENTITY_PRIORITY)
     return None
 
+# Display-only origin tags. `_client_label` is the capture-time sanitizer:
+# whitespace (including CR/LF, which would forge lines in logs and split the
+# one-line-per-entry landing blocks) collapses to single spaces, remaining
+# control characters go with it, and the result is truncated. The value is
+# still attacker-controlled free text, so html.escape stays mandatory at
+# render — but no consumer has to repeat this part.
+_LABEL = re.compile(r"[\x00-\x20\x7f]+")
+
+
+def _client_label(raw: str | None, limit: int) -> str:
+    collapsed = _LABEL.sub(" ", (raw or "").strip())
+    return collapsed[:limit].rstrip() if len(collapsed) > limit else collapsed
+
 
 def make_auth_middleware(config: Config):
     @web.middleware
@@ -183,6 +197,10 @@ def make_auth_middleware(config: Config):
         request["lane"] = lane
         request["priority"] = priority
         request["key_name"] = identity.name
+        # What tool is knocking: best-effort labels, consulted for nothing
+        # but the status page. Keys remain the only identity.
+        request["user_agent"] = _client_label(request.headers.get("User-Agent"), 200)
+        request["client_id"] = _client_label(request.headers.get("X-Client-Id"), 120)
         return await handler(request)
 
     return auth
@@ -526,9 +544,11 @@ def _count_finished(counters: dict[str, int], job: Job) -> None:
 
 def _count_accepted(app: web.Application, job: Job, scheduler: BackendScheduler) -> None:
     """Accepted = passed validation and routing. Per lane (unchanged keys),
-    per priority level (`accepted_p<n>` for the exposed levels) and per key
-    name — the attribution counters. Job priority is the scheduler's level
-    snap, matching what the queue and stats use."""
+    per priority level (`accepted_p<n>` for the exposed levels), per key
+    name and per (truncated) User-Agent — the attribution counters. Job
+    priority is the scheduler's level snap, matching what the queue and
+    stats use. UA/client tags are display labels: the key that
+    authenticated remains the only identity."""
     counters: dict[str, int] = app["counters"]
     counters["accepted_" + job.lane] += 1
     level = scheduler.level_for(job.priority)
@@ -538,6 +558,10 @@ def _count_accepted(app: web.Application, job: Job, scheduler: BackendScheduler)
     key_counters: dict[str, int] = app["key_counters"]
     name = job.key_name or "?"
     key_counters[name] = key_counters.get(name, 0) + 1
+    # Last request seen per key, for the status page's "who uses this key".
+    app["key_labels"][name] = {"user_agent": job.user_agent, "client_id": job.client_id}
+    ua_counters: dict[str, int] = app["ua_counters"]
+    ua_counters[job.user_agent] = ua_counters.get(job.user_agent, 0) + 1
 
 
 def _request_origin(request: web.Request) -> str:
@@ -569,16 +593,18 @@ def _global_by_priority(app: web.Application) -> dict[str, dict[str, int]]:
     return total
 
 
-def _global_by_key(app: web.Application) -> dict[str, dict[str, int]]:
-    """Live in-flight/queued per key plus lifetime accepted counts.
+def _global_by_key(app: web.Application) -> dict[str, dict[str, object]]:
+    """Live in-flight/queued per key, lifetime accepted counts, and the
+    last-seen display labels (User-Agent / X-Client-Id) for that key.
 
     Seeded from the configured identities, so the landing page lists the keys
-    that exist before any of them has been used.
+    that exist before any of them has been used. The labels are capture-time
+    sanitized strings; the key remains the only identity.
     """
     config: Config = app["config"]
-    by_key: dict[str, dict[str, int]] = {key.name: {"in_flight": 0, "queued": 0,
-                                                    "accepted": 0}
-                                         for key in config.api_keys}
+    by_key: dict[str, dict[str, object]] = {key.name: {"in_flight": 0, "queued": 0,
+                                                       "accepted": 0}
+                                            for key in config.api_keys}
     for scheduler in app["schedulers"].values():
         for name, entry in scheduler.snapshot()["by_key"].items():
             bucket = by_key.setdefault(name, {"in_flight": 0, "queued": 0, "accepted": 0})
@@ -587,13 +613,36 @@ def _global_by_key(app: web.Application) -> dict[str, dict[str, int]]:
     for name, accepted in app["key_counters"].items():
         bucket = by_key.setdefault(name, {"in_flight": 0, "queued": 0, "accepted": 0})
         bucket["accepted"] += accepted
+    labels: dict[str, dict[str, str]] = app["key_labels"]
+    for name, row in by_key.items():
+        label = labels.get(name, {"user_agent": "", "client_id": ""})
+        row["user_agent"] = label["user_agent"]
+        row["client_id"] = label["client_id"]
     return by_key
+
+
+def _global_by_user_agent(app: web.Application) -> dict[str, dict[str, int]]:
+    """Live in-flight/queued plus lifetime accepted, grouped by the truncated
+    User-Agent ("" when the client sent none). Display-only observability: a
+    label is free text, never an identity, and per-tool visibility works even
+    while everyone shares one token."""
+    by_ua: dict[str, dict[str, int]] = {}
+    for scheduler in app["schedulers"].values():
+        for ua, entry in scheduler.snapshot()["by_user_agent"].items():
+            bucket = by_ua.setdefault(ua, {"in_flight": 0, "queued": 0, "accepted": 0})
+            bucket["in_flight"] += entry["in_flight"]
+            bucket["queued"] += entry["queued"]
+    for ua, accepted in app["ua_counters"].items():
+        bucket = by_ua.setdefault(ua, {"in_flight": 0, "queued": 0, "accepted": 0})
+        bucket["accepted"] += accepted
+    return by_ua
 
 
 async def handle_index(request: web.Request) -> web.Response:
     app = request.app
     page = render_index(app["config"], app["schedulers"], _counters(app), _uptime(app),
-                        _request_origin(request), _global_by_key(app))
+                        _request_origin(request), _global_by_key(app),
+                        _global_by_user_agent(app))
     return web.Response(text=page, content_type="text/html", charset="utf-8")
 
 
@@ -632,6 +681,7 @@ def _stats_payload(app: web.Application) -> dict:
         "requests": requests,
         "by_priority": _global_by_priority(app),
         "by_key": _global_by_key(app),
+        "by_user_agent": _global_by_user_agent(app),
         "backends": backends,
         "aliases": dict(config.aliases),
     }
@@ -681,6 +731,8 @@ async def handle_chat(request: web.Request) -> web.Response:
         session_header=request.headers.get("X-Claude-Code-Session-Id"),
         priority=request["priority"],
         key_name=request["key_name"],
+        user_agent=request["user_agent"],
+        client_id=request["client_id"],
     )
     counters: dict[str, int] = request.app["counters"]
     _count_accepted(request.app, job, schedulers[backend.name])
@@ -734,6 +786,8 @@ async def handle_completions(request: web.Request) -> web.Response:
         session_header=request.headers.get("X-Claude-Code-Session-Id"),
         priority=request["priority"],
         key_name=request["key_name"],
+        user_agent=request["user_agent"],
+        client_id=request["client_id"],
     )
     counters: dict[str, int] = request.app["counters"]
     _count_accepted(request.app, job, schedulers[backend.name])
@@ -799,6 +853,10 @@ async def create_app(config: Config) -> web.Application:
     for level in config.priorities:
         app["counters"][f"accepted_p{level}"] = 0
     app["key_counters"] = {}
+    # Display-only traffic tags: last-seen origin labels per key, lifetime
+    # accepts per User-Agent ("" = the client sent none).
+    app["key_labels"] = {}
+    app["ua_counters"] = {}
 
     app.router.add_get("/", handle_index)
     app.router.add_get("/stats", handle_stats)

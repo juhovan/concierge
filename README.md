@@ -246,7 +246,13 @@ The page shows:
   setting and reads **paused** while running work holds worse-priority
   submissions;
 - per named key (and the implicit `chat`/`bg` identities): in-flight, queued
-  and accepted requests — names only, never key values;
+  and accepted requests — names only, never key values — plus the last-seen
+  `User-Agent` / `X-Client-Id` labels of that key's traffic;
+- **Traffic by client**: the same three counts grouped by the (truncated)
+  `User-Agent` header, so per-tool visibility works while callers still
+  share one token (`(none)` when the client sent none). These tags are
+  display-only labels — attacker-controlled text, sanitized and escaped —
+  never consulted for auth or priority; the key remains the only identity.
 - live counters — accepted per lane and per level, finished ok / failed
   upstream / abandoned client, preemptions triggered, resumptions started —
   plus uptime;
@@ -258,7 +264,9 @@ every ~5 s. `/stats` answers
 `{version, uptime_seconds, requests: {accepted_chat, accepted_bg,
 accepted_p1..accepted_p5, finished_ok, failed_upstream, abandoned_client,
 preemptions, resumptions}, by_priority: {"<level>": {in_flight, queued}},
-by_key: {name: {in_flight, queued, accepted}}, backends: [{name, base_url,
+by_key: {name: {in_flight, queued, accepted, user_agent, client_id}},
+by_user_agent: {"<user-agent>": {in_flight, queued, accepted}},
+backends: [{name, base_url,
 limit, cancel, resume, preempt, pause_bg_during_chat, completions,
 running: [{model, lane, priority, key, preempted, resuming, started}],
 queues: {resume}, by_priority: {…}, by_key: {…}, bg_paused}], aliases: {…}}`.

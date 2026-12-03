@@ -88,6 +88,8 @@ _SCRIPT = """
   }
   function cell(v) { var td = document.createElement("td"); td.className = "num";
                      td.textContent = v; return td; }
+  function tcell(v) { var td = document.createElement("td"); td.textContent = v;
+                      return td; }
   function tick() {
     fetch("stats", { headers: { "Accept": "application/json" } })
       .then(function (r) { return r.ok ? r.json() : null; })
@@ -114,7 +116,21 @@ _SCRIPT = """
             tr.appendChild(cell(k.in_flight));
             tr.appendChild(cell(k.queued));
             tr.appendChild(cell(k.accepted));
+            tr.appendChild(tcell(k.user_agent || ""));
+            tr.appendChild(tcell(k.client_id || ""));
             keys.appendChild(tr);
+          });
+        }
+        var uas = document.getElementById("ua-body");
+        if (uas) {
+          uas.textContent = "";
+          Object.keys(s.by_user_agent || {}).sort().forEach(function (ua) {
+            var u = s.by_user_agent[ua], tr = document.createElement("tr");
+            tr.appendChild(tcell(ua || "(none)"));
+            tr.appendChild(cell(u.in_flight));
+            tr.appendChild(cell(u.queued));
+            tr.appendChild(cell(u.accepted));
+            uas.appendChild(tr);
           });
         }
       })
@@ -336,24 +352,49 @@ def _priorities(config: Config, schedulers: dict[str, BackendScheduler]) -> str:
             "lane (5), or the API key's default.</p>")
 
 
-def _keys(by_key: dict[str, dict[str, int]]) -> str:
+def _keys(by_key: dict[str, dict]) -> str:
     """Attribution rows for the named keys (and the implicit chat/bg
     identities): name only, never a key value — and hostile names are escaped
-    like everything else."""
+    like everything else. The last two columns are the last-seen origin
+    labels of that key's traffic (display strings, not identities)."""
     if not by_key:
         return ('<p class="mut">No traffic attributed to a key yet.</p>')
     rows = "".join(
         f'<tr><td><code>{_e(name)}</code></td>'
         f'<td class="num">{entry["in_flight"]}</td>'
         f'<td class="num">{entry["queued"]}</td>'
-        f'<td class="num">{entry["accepted"]}</td></tr>'
+        f'<td class="num">{entry["accepted"]}</td>'
+        f'<td>{_e(_flat(entry.get("user_agent", "")))}</td>'
+        f'<td>{_e(_flat(entry.get("client_id", "")))}</td></tr>'
         for name, entry in sorted(by_key.items()))
     return ('<table id="keys"><tr><th>Key name</th><th>In-flight</th><th>Queued</th>'
-            "<th>Accepted</th></tr>"
+            "<th>Accepted</th><th>User-Agent (last)</th><th>Client id (last)</th></tr>"
             f'<tbody id="keys-body">{rows}</tbody></table>'
             '<p class="mut">Requests attributed to the API key that authenticated them '
             "— behind a shared proxy token the key name is the only reliable origin. "
             "Key values are never shown.</p>")
+
+
+def _traffic(by_ua: dict[str, dict]) -> str:
+    """Traffic grouped by the truncated User-Agent header: per-tool
+    visibility while callers still share one token. The header is
+    attacker-controlled free text, so rows are control-flattened and escaped
+    server-side (`(none)` = the client sent no User-Agent), and the JS
+    refresh rebuilds them with textContent. Labels describe clients; keys
+    remain the only identity."""
+    if not by_ua:
+        return '<p class="mut">No traffic attributed to a client yet.</p>'
+    rows = "".join(
+        f'<tr><td><code>{_e(_flat(ua)) if ua else "(none)"}</code></td>'
+        f'<td class="num">{entry["in_flight"]}</td>'
+        f'<td class="num">{entry["queued"]}</td>'
+        f'<td class="num">{entry["accepted"]}</td></tr>'
+        for ua, entry in sorted(by_ua.items()))
+    return ('<table id="ua"><tr><th>Client (User-Agent)</th><th>In-flight</th>'
+            "<th>Queued</th><th>Accepted</th></tr>"
+            f'<tbody id="ua-body">{rows}</tbody></table>'
+            "<p class=\"mut\">Best-effort labels from the request's <code>User-Agent</code> "
+            "header (truncated, one line): which tool is knocking, not who is allowed.</p>")
 
 
 def _requests(counters: dict[str, int], uptime_seconds: float) -> str:
@@ -391,7 +432,8 @@ def _curl(config: Config) -> str:
 
 def render_index(config: Config, schedulers: dict[str, BackendScheduler],
                  counters: dict[str, int], uptime_seconds: float, origin: str,
-                 by_key: dict[str, dict[str, int]] | None = None) -> str:
+                 by_key: dict[str, dict] | None = None,
+                 by_user_agent: dict[str, dict] | None = None) -> str:
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -418,6 +460,8 @@ can cancel.</p>
 {_priorities(config, schedulers)}
 <h2>Keys</h2>
 {_keys(by_key or {})}
+<h2>Traffic by client</h2>
+{_traffic(by_user_agent or {})}
 <h2>Requests</h2>
 {_requests(counters, uptime_seconds)}
 <h2>Try it</h2>

@@ -614,7 +614,7 @@ def test_stats_shape_matches_the_landing_page_contract(rig):
             assert response.status == 200
             stats = await response.json()
             assert set(stats) == {"version", "uptime_seconds", "requests", "by_priority",
-                                  "by_key", "backends", "aliases"}
+                                  "by_key", "by_user_agent", "backends", "aliases"}
             assert stats["version"]
             assert stats["uptime_seconds"] >= 0
             assert set(stats["requests"]) == EXPECTED_REQUEST_KEYS

@@ -28,10 +28,15 @@ class Job:
 
     def __init__(self, lane: str, backend: Backend, body: dict, model: str, upstream_model: str,
                  session_header: str | None, priority: int = 3,
-                 key_name: str | None = None) -> None:
+                 key_name: str | None = None,
+                 user_agent: str = "", client_id: str = "") -> None:
         self.lane = lane
         self.priority = priority
         self.key_name = key_name
+        # Display-only origin tags (truncated request headers, captured in the
+        # middleware): never auth, never priority, only traffic labelling.
+        self.user_agent = user_agent
+        self.client_id = client_id
         self.backend = backend
         self.body = body
         self.model = model
@@ -230,13 +235,19 @@ class BackendScheduler:
             for level in self.levels
         }
         by_key: dict[str, dict[str, int]] = {}
-        for job in self._running:
+        by_user_agent: dict[str, dict[str, int]] = {}
+
+        def tally(job: Job, field: str) -> None:
             entry = by_key.setdefault(job.key_name or "?", {"in_flight": 0, "queued": 0})
-            entry["in_flight"] += 1
+            entry[field] += 1
+            bucket = by_user_agent.setdefault(job.user_agent, {"in_flight": 0, "queued": 0})
+            bucket[field] += 1
+
+        for job in self._running:
+            tally(job, "in_flight")
         for queue in self._q.values():
             for job in queue:
-                entry = by_key.setdefault(job.key_name or "?", {"in_flight": 0, "queued": 0})
-                entry["queued"] += 1
+                tally(job, "queued")
         return {
             "running": [
                 {"model": job.model, "lane": job.lane, "priority": job.priority,
@@ -249,6 +260,7 @@ class BackendScheduler:
             "queues": {"resume": len(self._resume)},
             "by_priority": by_priority,
             "by_key": by_key,
+            "by_user_agent": by_user_agent,
             "bg_paused": self.bg_paused(),
         }
 

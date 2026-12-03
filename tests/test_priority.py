@@ -6,7 +6,7 @@ from __future__ import annotations
 import asyncio
 import json
 
-from conftest import BG_KEY, CHAT_KEY, Rig, run
+from conftest import BG_KEY, CHAT_KEY, Rig, make_backend, make_config, run
 
 from concierge.config import ApiKey
 
@@ -228,15 +228,20 @@ def test_named_key_authenticates_and_attributes(rig):
         try:
             # Configured keys are listed from the start, at zero.
             stats = await (await r.client.get("/stats", headers=auth("secret-ci"))).json()
-            assert stats["by_key"] == {"ci": {"in_flight": 0, "queued": 0, "accepted": 0},
-                                       "laptop": {"in_flight": 0, "queued": 0, "accepted": 0}}
+            assert stats["by_key"] == {
+                "ci": {"in_flight": 0, "queued": 0, "accepted": 0,
+                       "user_agent": "", "client_id": ""},
+                "laptop": {"in_flight": 0, "queued": 0, "accepted": 0,
+                           "user_agent": "", "client_id": ""}}
 
             response = await r.client.post("/v1/chat/completions", json=chat_body(),
                                            headers=auth("secret-ci"))
             assert response.status == 200
             stats = await (await r.client.get("/stats", headers=auth("secret-ci"))).json()
             assert stats["requests"]["accepted_p2"] == 1  # the key's default level
-            assert stats["by_key"]["ci"] == {"in_flight": 0, "queued": 0, "accepted": 1}
+            core = {k: v for k, v in stats["by_key"]["ci"].items()
+                    if k not in ("user_agent", "client_id")}
+            assert core == {"in_flight": 0, "queued": 0, "accepted": 1}
             # The header still overrides the key default.
             response = await r.client.post("/v1/chat/completions", json=chat_body(),
                                            headers=auth("secret-laptop",
@@ -325,6 +330,101 @@ def test_landing_priority_cells_track_live_state(rig):
             r.fake.gate.set()
             for task in (first, second, queued):
                 assert (await asyncio.wait_for(task, 15)).status == 200
+        finally:
+            await r.close()
+
+    run(scenario())
+
+
+# -------------------------------------------------------- origin tags (display only)
+
+
+def test_origin_labels_show_up_in_stats_and_landing(rig):
+    """User-Agent + X-Client-Id ride along as labels: the key's by_key entry
+    carries the last-seen pair, and the by_user_agent rollup counts per tool
+    even while callers still share one token."""
+    async def scenario():
+        r = rig()
+        await r.start(config_overrides={"api_keys": CI_KEYS})
+        try:
+            response = await r.client.post(
+                "/v1/chat/completions", json=chat_body(),
+                headers=auth("secret-ci", **{"User-Agent": "claude-code/1.2 (build box)",
+                                             "X-Client-Id": "dev-box-7"}))
+            assert response.status == 200
+            stats = await (await r.client.get("/stats", headers=auth("secret-ci"))).json()
+            assert stats["by_user_agent"]["claude-code/1.2 (build box)"] == {
+                "in_flight": 0, "queued": 0, "accepted": 1}
+            assert stats["by_key"]["ci"]["user_agent"] == "claude-code/1.2 (build box)"
+            assert stats["by_key"]["ci"]["client_id"] == "dev-box-7"
+            page = await (await r.client.get("/", headers=auth(CHAT_KEY))).text()
+            assert "<h2>Traffic by client</h2>" in page
+            assert "claude-code/1.2 (build box)" in page and "dev-box-7" in page
+        finally:
+            await r.close()
+
+    run(scenario())
+
+
+def test_hostile_user_agent_is_escaped(rig):
+    """Markup in the header reaches the page only as escaped text."""
+    async def scenario():
+        r = rig()
+        await r.start(config_overrides={"api_keys": CI_KEYS})
+        try:
+            response = await r.client.post(
+                "/v1/chat/completions", json=chat_body(),
+                headers=auth("secret-ci", **{"User-Agent": "<img src=x onerror=alert(1)>",
+                                             "X-Client-Id": 'z"><script>bad()</script>'}))
+            assert response.status == 200
+            page = await (await r.client.get("/", headers=auth(CHAT_KEY))).text()
+            assert "<img src=x" not in page and "<script>bad()</script>" not in page
+            assert "&lt;img src=x onerror=alert(1)&gt;" in page
+        finally:
+            await r.close()
+
+    run(scenario())
+
+
+def test_origin_labels_cannot_forge_a_line():
+    """Capture flattens every control character (a newline in a label would
+    split a log line or the one-line-per-entry page rows), and the renderer
+    keeps its own escape discipline for whatever it is handed."""
+    from concierge.app import _client_label
+    from concierge.landing import render_index
+    from concierge.scheduler import BackendScheduler
+
+    assert _client_label("evil\nINJECTED\r\x01stuff", 200) == "evil INJECTED stuff"
+    assert len(_client_label("u" * 300, 200)) == 200
+    assert _client_label(None, 200) == ""
+
+    backend = make_backend("http://127.0.0.1:1/v1")
+    hostile = 'evil<img src=x onerror=alert(1)>\nINJECTED'
+    page = render_index(make_config(backend), {"abyss": BackendScheduler(backend)},
+                        {}, 0.0, "http://x",
+                        by_user_agent={hostile: {"in_flight": 1, "queued": 0,
+                                                 "accepted": 2}})
+    assert "<img src=x" not in page
+    # One row: markup escaped, the control character spelled out.
+    assert "evil&lt;img src=x onerror=alert(1)&gt;\\x0aINJECTED" in page
+
+
+def test_missing_user_agent_buckets_as_none(rig):
+    """No User-Agent header is still traffic: it groups under "" and the
+    page shows it as (none)."""
+    async def scenario():
+        r = rig()
+        await r.start()
+        try:
+            response = await r.client.request(
+                "POST", "/v1/chat/completions", json=chat_body(),
+                headers=auth(CHAT_KEY), skip_auto_headers=["user-agent"])
+            assert response.status == 200
+            stats = await (await r.client.get("/stats", headers=auth(CHAT_KEY))).json()
+            assert stats["by_user_agent"][""] == {"in_flight": 0, "queued": 0,
+                                                  "accepted": 1}
+            page = await (await r.client.get("/", headers=auth(CHAT_KEY))).text()
+            assert "<code>(none)</code>" in page
         finally:
             await r.close()
 
