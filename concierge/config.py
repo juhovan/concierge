@@ -2,8 +2,11 @@
 
 The runtime file is a plain YAML the operator supplies (see
 `config.example.yml`); this module only validates it.
-"""
 
+Priority levels (`priorities`, default 1..5 where 1 is the highest) and named
+bearer keys (`api_keys`) are validated here; the auth middleware and
+scheduler consume them.
+"""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -14,6 +17,13 @@ import yaml
 CANCEL_NONE = "none"
 CANCEL_STRATA = "strata_cancel"
 CANCELS = (CANCEL_NONE, CANCEL_STRATA)
+
+MAX_PRIORITY = 5
+DEFAULT_PRIORITIES: tuple[int, ...] = (1, 2, 3, 4, 5)
+# Priority of the implicit identities when no `api_keys` are configured: the
+# two-lane model, chat on top and background at the bottom.
+CHAT_IDENTITY_PRIORITY = 1
+BG_IDENTITY_PRIORITY = MAX_PRIORITY
 
 
 class ConfigError(Exception):
@@ -45,6 +55,19 @@ class Backend:
 
 
 @dataclass(frozen=True)
+class ApiKey:
+    """One named bearer token: requests authenticated with it are attributed
+    to `name` in /stats and inherit `priority` unless the request overrides
+    it with `X-Priority`. `origins` is a free-text label for the operator —
+    it is only ever shown on the landing page, never used for routing."""
+
+    name: str
+    key: str
+    priority: int
+    origins: str = ""
+
+
+@dataclass(frozen=True)
 class Config:
     listen: str
     port: int
@@ -54,6 +77,8 @@ class Config:
     models_cache_seconds: float
     backends: dict[str, Backend]
     aliases: dict[str, str]
+    priorities: tuple[int, ...] = DEFAULT_PRIORITIES
+    api_keys: tuple[ApiKey, ...] = ()
 
     def backend_for(self, model: str) -> tuple[Backend, str]:
         """`<backend>/<model>` routes to that backend; anything else uses the default.
@@ -185,6 +210,73 @@ def _aliases(raw_value: object, backends: dict[str, Backend]) -> dict[str, str]:
     return aliases
 
 
+def _priorities(raw_value: object) -> tuple[int, ...]:
+    """Validate `priorities:` — distinct levels in 1..MAX_PRIORITY.
+
+    Exposing fewer levels is allowed (e.g. [1, 5] keeps the two-lane model
+    while the machinery is level-based); an empty or duplicate list cannot
+    define an admission order, so it fails at load.
+    """
+    if raw_value is None:
+        return DEFAULT_PRIORITIES
+    if not isinstance(raw_value, list) or not raw_value:
+        raise ConfigError("priorities must be a non-empty list of levels")
+    levels: list[int] = []
+    for item in raw_value:
+        try:
+            level = int(item)
+        except (TypeError, ValueError) as exc:
+            raise ConfigError(f"priority level must be an integer, got {item!r}") from exc
+        if not 1 <= level <= MAX_PRIORITY:
+            raise ConfigError(f"priority level out of range 1..{MAX_PRIORITY}: {level}")
+        if level in levels:
+            raise ConfigError(f"duplicate priority level: {level}")
+        levels.append(level)
+    return tuple(sorted(levels))
+
+
+def _api_keys(raw_value: object, priorities: tuple[int, ...]) -> tuple[ApiKey, ...]:
+    """Validate `api_keys:` — named bearer tokens with a default priority.
+
+    Names and key values must both be unique: the name is the attribution id
+    in /stats, and two entries sharing a secret could never be told apart.
+    """
+    if raw_value is None:
+        return ()
+    if not isinstance(raw_value, list) or not raw_value:
+        raise ConfigError("api_keys must be a non-empty list of {name, key, ...}")
+    keys: list[ApiKey] = []
+    seen_names: set[str] = set()
+    seen_secrets: set[str] = set()
+    for item in raw_value:
+        if not isinstance(item, dict):
+            raise ConfigError(f"api_keys entry must be a mapping, got {item!r}")
+        name = item.get("name")
+        if not isinstance(name, str) or not name:
+            raise ConfigError(f"api_keys entry without a name: {item!r}")
+        if name in seen_names:
+            raise ConfigError(f"duplicate api key name: {name!r}")
+        key = item.get("key")
+        if not isinstance(key, str) or not key:
+            raise ConfigError(f"api key {name!r}: key must be a non-empty string")
+        if key in seen_secrets:
+            raise ConfigError(f"api key {name!r}: its key value duplicates another entry")
+        priority = item.get("priority", 3)
+        try:
+            priority = int(priority)
+        except (TypeError, ValueError) as exc:
+            raise ConfigError(f"api key {name!r}: priority must be an integer, got {priority!r}") from exc
+        if priority not in priorities:
+            raise ConfigError(f"api key {name!r}: priority {priority} is not an exposed level {list(priorities)}")
+        origins = item.get("origins", "")
+        if not isinstance(origins, str):
+            raise ConfigError(f"api key {name!r}: origins must be a string label")
+        seen_names.add(name)
+        seen_secrets.add(key)
+        keys.append(ApiKey(name=name, key=key, priority=priority, origins=origins))
+    return tuple(keys)
+
+
 def parse_config(raw: dict) -> Config:
     if not isinstance(raw, dict):
         raise ConfigError("configuration must be a mapping")
@@ -194,6 +286,8 @@ def parse_config(raw: dict) -> Config:
     bg_api_key = raw.get("bg_api_key", chat_api_key)
     if not isinstance(bg_api_key, str) or not bg_api_key:
         raise ConfigError("bg_api_key must be a non-empty string")
+    priorities = _priorities(raw.get("priorities"))
+    api_keys = _api_keys(raw.get("api_keys"), priorities)
     defaults = {
         "connect_timeout": _number(raw, "connect_timeout", 10),
         "read_timeout": _number(raw, "read_timeout", 1800),
@@ -223,6 +317,8 @@ def parse_config(raw: dict) -> Config:
         models_cache_seconds=_number(raw, "models_cache_seconds", 60, 0),
         backends=backends,
         aliases=aliases,
+        priorities=priorities,
+        api_keys=api_keys,
     )
 
 

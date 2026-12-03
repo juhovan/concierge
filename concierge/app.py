@@ -1,12 +1,26 @@
-"""OpenAI-compatible front door: model aliases plus chat priority over background.
+"""OpenAI-compatible front door: model aliases plus 5-level priority admission.
 
-Two lanes:
-  * chat        `POST /v1/chat/completions`
-  * background  `POST /bg/v1/chat/completions` or `X-Priority: background`
+Priorities: every request resolves to a level 1..5 (1 = highest). First
+match wins: a well-formed `X-Priority` header (`1`..`5`, legacy `chat`->1 /
+`background`->5) > the `/bg/...` path (background default = 5) > the default
+priority of the API key that authenticated the request (named keys, or the
+implicit `chat`/`bg` identities) > 3. A malformed non-empty `X-Priority` is a
+400 — a client that set the header but got it wrong must hear about it.
 
-Per backend there is an in-flight limit and one queue per lane. Chat is admitted
-before background work; on a backend that can cancel (`strata_cancel`) a running
-background answer is preempted to let a chat start, then resumed after it.
+Named keys (`api_keys` in the config) attribute every request to its origin:
+requests authenticated with the same shared token behind the nginx edge are
+otherwise indistinguishable, because the peer address is the proxy's. Each
+key's name shows up in `/stats` (`by_key`) and on the landing page; the key
+VALUE never appears on either. Without `api_keys`, auth behaves exactly as
+in the two-lane days: `chat_api_key` guards the normal paths, `bg_api_key`
+the `/bg/...` ones, and priority comes from path/header alone.
+
+Per backend there is an in-flight limit shared across levels and one queue
+per level; on a backend that can cancel (`strata_cancel`) a waiting job
+preempts running work at a strictly lower priority, then that work is
+resumed and spliced into one continuous stream. Preemption/resume
+registration (`strata_resume`) stays tied to the background lane — the
+`/bg/...` paths or the legacy `X-Priority: background` header.
 
 `aliases` in the config maps stable client-facing model ids (`architect`) to a
 `<backend>/<model>` target, so repointing an alias needs no client change. An
@@ -27,13 +41,14 @@ import contextlib
 import hmac
 import json
 import logging
+import re
 import time
 
 import aiohttp
 from aiohttp import ClientSession, ClientTimeout, TCPConnector, web
 
 from . import __version__
-from .config import CANCEL_STRATA, Config
+from .config import BG_IDENTITY_PRIORITY, CANCEL_STRATA, CHAT_IDENTITY_PRIORITY, MAX_PRIORITY, ApiKey, Config
 from .landing import COUNTER_KEYS, render_index
 from .scheduler import BackendScheduler, Job
 from .sse import ClientGone, SSEParser, Streamer, role_only
@@ -83,23 +98,109 @@ def _error_text(error: object) -> str:
 
 # --------------------------------------------------------------------------- auth
 
+def _priority_header(raw: str | None) -> int | None:
+    """`X-Priority` as a level, or None when the header does not decide.
+
+    Accepted: `1`..`MAX_PRIORITY`, plus the legacy lane names (`chat` -> 1,
+    `background` -> MAX_PRIORITY). Absent or blank is "no header". Anything
+    else is clearly malformed (a word that is not a lane name, a number
+    outside 1..5) and raises — the request is a 400 rather than a silently
+    different priority than the client asked for.
+    """
+    value = (raw or "").strip().lower()
+    if not value:
+        return None
+    if value == "chat":
+        return CHAT_IDENTITY_PRIORITY
+    if value == "background":
+        return BG_IDENTITY_PRIORITY
+    try:
+        level = int(value)
+    except ValueError:
+        raise ValueError(f"malformed X-Priority {raw!r}")
+    if not 1 <= level <= MAX_PRIORITY:
+        raise ValueError(f"X-Priority out of range 1..{MAX_PRIORITY}: {raw!r}")
+    return level
+
+
+def _identity(config: Config, token: str) -> ApiKey | None:
+    """The configured identity a bearer token matches, or None.
+
+    Constant-time against every candidate: named keys first, then the two
+    shared lane tokens (identities `chat`/`bg`, priorities 1 and 5 — the
+    two-lane model as the degenerate case). Never logs or echoes the token.
+    """
+    for entry in config.api_keys:
+        if hmac.compare_digest(token, entry.key):
+            return entry
+    if hmac.compare_digest(token, config.chat_api_key):
+        return ApiKey(name="chat", key=config.chat_api_key, priority=CHAT_IDENTITY_PRIORITY)
+    if hmac.compare_digest(token, config.bg_api_key):
+        return ApiKey(name="bg", key=config.bg_api_key, priority=BG_IDENTITY_PRIORITY)
+    return None
+
+# Display-only origin tags. `_client_label` is the capture-time sanitizer:
+# whitespace (including CR/LF, which would forge lines in logs and split the
+# one-line-per-entry landing blocks) collapses to single spaces, remaining
+# control characters go with it, and the result is truncated. The value is
+# still attacker-controlled free text, so html.escape stays mandatory at
+# render — but no consumer has to repeat this part.
+_LABEL = re.compile(r"[\x00-\x20\x7f]+")
+
+
+def _client_label(raw: str | None, limit: int) -> str:
+    collapsed = _LABEL.sub(" ", (raw or "").strip())
+    return collapsed[:limit].rstrip() if len(collapsed) > limit else collapsed
+
+
 def make_auth_middleware(config: Config):
     @web.middleware
     async def auth(request: web.Request, handler):
         path = request.path
         if path == "/healthz":
             return await handler(request)
+        header = request.headers.get("Authorization", "")
+        token = header[7:] if header[:7].lower() == "bearer " else ""
+        identity = _identity(config, token) if token else None
+        if identity is None:
+            return error_response(401, "invalid api key", type_="authentication_error")
         lane = "chat"
         if path.startswith("/bg/"):
             lane = "bg"
-        elif path.endswith("/completions") and request.headers.get("X-Priority", "").strip().lower() == "background":
+        elif path.endswith("/completions") \
+                and (request.headers.get("X-Priority") or "").strip().lower() == "background":
+            # The legacy two-lane spelling still selects the background lane
+            # (and with it the strata_resume registration) on normal paths.
             lane = "bg"
-        expected = config.bg_api_key if lane == "bg" else config.chat_api_key
-        header = request.headers.get("Authorization", "")
-        token = header[7:] if header[:7].lower() == "bearer " else ""
-        if not token or not hmac.compare_digest(token, expected):
-            return error_response(401, "invalid api key", type_="authentication_error")
+        if not config.api_keys:
+            # Full back-compat: with no named keys the token must match the
+            # lane's shared token exactly — the chat key never reaches /bg
+            # and the bg key never reaches the normal paths.
+            expected = config.bg_api_key if lane == "bg" else config.chat_api_key
+            if not hmac.compare_digest(token, expected):
+                return error_response(401, "invalid api key", type_="authentication_error")
+        try:
+            # Only authenticated callers learn their header was malformed.
+            header_priority = _priority_header(request.headers.get("X-Priority"))
+        except ValueError as exc:
+            return error_response(400, str(exc))
+        # Priority: header > /bg path > the key's default. On a /bg path the
+        # explicit background intent beats a key default (that is what /bg
+        # means); on the normal paths the key default is the point of named
+        # keys, and the implicit chat identity keeps priority 1.
+        if header_priority is not None:
+            priority = header_priority
+        elif lane == "bg":
+            priority = BG_IDENTITY_PRIORITY
+        else:
+            priority = identity.priority
         request["lane"] = lane
+        request["priority"] = priority
+        request["key_name"] = identity.name
+        # What tool is knocking: best-effort labels, consulted for nothing
+        # but the status page. Keys remain the only identity.
+        request["user_agent"] = _client_label(request.headers.get("User-Agent"), 200)
+        request["client_id"] = _client_label(request.headers.get("X-Client-Id"), 120)
         return await handler(request)
 
     return auth
@@ -441,6 +542,42 @@ def _count_finished(counters: dict[str, int], job: Job) -> None:
         counters["finished_ok"] += 1
 
 
+def _count_accepted(app: web.Application, job: Job, scheduler: BackendScheduler) -> None:
+    """Accepted = passed validation and routing. Per lane (unchanged keys),
+    per priority level (`accepted_p<n>` for the exposed levels), per key
+    name and per (truncated) User-Agent — the attribution counters. Job
+    priority is the scheduler's level snap, matching what the queue and
+    stats use. UA/client tags are display labels: the key that
+    authenticated remains the only identity."""
+    counters: dict[str, int] = app["counters"]
+    counters["accepted_" + job.lane] += 1
+    level = scheduler.level_for(job.priority)
+    key = f"accepted_p{level}"
+    if key in counters:
+        counters[key] += 1
+    key_counters: dict[str, int] = app["key_counters"]
+    name = job.key_name or "?"
+    key_counters[name] = key_counters.get(name, 0) + 1
+    # Last request seen per key, for the status page's "who uses this key".
+    app["key_labels"][name] = {"user_agent": job.user_agent, "client_id": job.client_id}
+    _bump_ua(app, job.user_agent)
+
+
+# The UA header is attacker-controlled free text, so its bucket map is
+# bounded: at most this many distinct UAs are tracked, oldest-inserted first
+# out (dicts keep insertion order; updating a live bucket does not save it —
+# an attacker cannot pin the map with one hot UA anyway, and losing the
+# counts of stale buckets costs only display history).
+MAX_UA_BUCKETS = 200
+
+
+def _bump_ua(app: web.Application, ua: str) -> None:
+    ua_counters: dict[str, int] = app["ua_counters"]
+    ua_counters[ua] = ua_counters.get(ua, 0) + 1
+    while len(ua_counters) > MAX_UA_BUCKETS:
+        ua_counters.pop(next(iter(ua_counters)))
+
+
 def _request_origin(request: web.Request) -> str:
     """This request's public origin (scheme + host), for the copy-paste URLs.
 
@@ -458,10 +595,68 @@ def _request_origin(request: web.Request) -> str:
     return str(origin)
 
 
+def _global_by_priority(app: web.Application) -> dict[str, dict[str, int]]:
+    """Live in-flight/queued per priority level, summed over all backends."""
+    config: Config = app["config"]
+    total = {str(level): {"in_flight": 0, "queued": 0} for level in config.priorities}
+    for scheduler in app["schedulers"].values():
+        for level, entry in scheduler.snapshot()["by_priority"].items():
+            bucket = total.setdefault(level, {"in_flight": 0, "queued": 0})
+            bucket["in_flight"] += entry["in_flight"]
+            bucket["queued"] += entry["queued"]
+    return total
+
+
+def _global_by_key(app: web.Application) -> dict[str, dict[str, object]]:
+    """Live in-flight/queued per key, lifetime accepted counts, and the
+    last-seen display labels (User-Agent / X-Client-Id) for that key.
+
+    Seeded from the configured identities, so the landing page lists the keys
+    that exist before any of them has been used. The labels are capture-time
+    sanitized strings; the key remains the only identity.
+    """
+    config: Config = app["config"]
+    by_key: dict[str, dict[str, object]] = {key.name: {"in_flight": 0, "queued": 0,
+                                                       "accepted": 0}
+                                            for key in config.api_keys}
+    for scheduler in app["schedulers"].values():
+        for name, entry in scheduler.snapshot()["by_key"].items():
+            bucket = by_key.setdefault(name, {"in_flight": 0, "queued": 0, "accepted": 0})
+            bucket["in_flight"] += entry["in_flight"]
+            bucket["queued"] += entry["queued"]
+    for name, accepted in app["key_counters"].items():
+        bucket = by_key.setdefault(name, {"in_flight": 0, "queued": 0, "accepted": 0})
+        bucket["accepted"] += accepted
+    labels: dict[str, dict[str, str]] = app["key_labels"]
+    for name, row in by_key.items():
+        label = labels.get(name, {"user_agent": "", "client_id": ""})
+        row["user_agent"] = label["user_agent"]
+        row["client_id"] = label["client_id"]
+    return by_key
+
+
+def _global_by_user_agent(app: web.Application) -> dict[str, dict[str, int]]:
+    """Live in-flight/queued plus lifetime accepted, grouped by the truncated
+    User-Agent ("" when the client sent none). Display-only observability: a
+    label is free text, never an identity, and per-tool visibility works even
+    while everyone shares one token."""
+    by_ua: dict[str, dict[str, int]] = {}
+    for scheduler in app["schedulers"].values():
+        for ua, entry in scheduler.snapshot()["by_user_agent"].items():
+            bucket = by_ua.setdefault(ua, {"in_flight": 0, "queued": 0, "accepted": 0})
+            bucket["in_flight"] += entry["in_flight"]
+            bucket["queued"] += entry["queued"]
+    for ua, accepted in app["ua_counters"].items():
+        bucket = by_ua.setdefault(ua, {"in_flight": 0, "queued": 0, "accepted": 0})
+        bucket["accepted"] += accepted
+    return by_ua
+
+
 async def handle_index(request: web.Request) -> web.Response:
     app = request.app
     page = render_index(app["config"], app["schedulers"], _counters(app), _uptime(app),
-                        _request_origin(request))
+                        _request_origin(request), _global_by_key(app),
+                        _global_by_user_agent(app))
     return web.Response(text=page, content_type="text/html", charset="utf-8")
 
 
@@ -469,6 +664,11 @@ def _stats_payload(app: web.Application) -> dict:
     """Machine-readable twin of the landing page."""
     config: Config = app["config"]
     schedulers: dict[str, BackendScheduler] = app["schedulers"]
+    requests = _counters(app)
+    for level in config.priorities:
+        key = f"accepted_p{level}"
+        if key in app["counters"]:
+            requests[key] = app["counters"][key]
     backends = []
     for name in sorted(config.backends):
         backend = config.backends[name]
@@ -485,11 +685,19 @@ def _stats_payload(app: web.Application) -> dict:
             "running": snap["running"],
             "bg_paused": snap["bg_paused"],
             "queues": snap["queues"],
+            "by_priority": snap["by_priority"],
+            # Per-backend view is LIVE counts only; `accepted` is a lifetime
+            # app counter, merged per backend it would double-count a key's
+            # accepts across every backend (the global `by_key` owns it).
+            "by_key": snap["by_key"],
         })
     return {
         "version": __version__,
         "uptime_seconds": round(_uptime(app), 3),
-        "requests": _counters(app),
+        "requests": requests,
+        "by_priority": _global_by_priority(app),
+        "by_key": _global_by_key(app),
+        "by_user_agent": _global_by_user_agent(app),
         "backends": backends,
         "aliases": dict(config.aliases),
     }
@@ -537,9 +745,13 @@ async def handle_chat(request: web.Request) -> web.Response:
         model=model,
         upstream_model=upstream_model,
         session_header=request.headers.get("X-Claude-Code-Session-Id"),
+        priority=request["priority"],
+        key_name=request["key_name"],
+        user_agent=request["user_agent"],
+        client_id=request["client_id"],
     )
     counters: dict[str, int] = request.app["counters"]
-    counters["accepted_" + job.lane] += 1  # accepted: it passed validation and routing
+    _count_accepted(request.app, job, schedulers[backend.name])
     scheduler = schedulers[backend.name]
     streamer: Streamer | None = None
     response: web.StreamResponse | None = None
@@ -560,9 +772,9 @@ async def handle_chat(request: web.Request) -> web.Response:
 async def handle_completions(request: web.Request) -> web.Response:
     """Minimal passthrough for backends that serve `/v1/completions`.
 
-    It shares the backend's admission limit but is never preempted or resumed
-    (there is no delta splice for the legacy format). Aliases resolve here as
-    well; the legacy body keeps its `prompt` shape.
+    It shares the backend's admission limit and priority queue but is never
+    preempted or resumed (there is no delta splice for the legacy format).
+    Aliases resolve here as well; the legacy body keeps its `prompt` shape.
     """
     config: Config = request.app["config"]
     session: ClientSession = request.app["session"]
@@ -588,9 +800,13 @@ async def handle_completions(request: web.Request) -> web.Response:
         model=model,
         upstream_model=upstream_model,
         session_header=request.headers.get("X-Claude-Code-Session-Id"),
+        priority=request["priority"],
+        key_name=request["key_name"],
+        user_agent=request["user_agent"],
+        client_id=request["client_id"],
     )
     counters: dict[str, int] = request.app["counters"]
-    counters["accepted_" + job.lane] += 1
+    _count_accepted(request.app, job, schedulers[backend.name])
     scheduler = schedulers[backend.name]
     await scheduler.submit(job)
     await job.admit.wait()
@@ -634,7 +850,8 @@ async def handle_completions(request: web.Request) -> web.Response:
 
 async def create_app(config: Config) -> web.Application:
     session = ClientSession(connector=TCPConnector(limit=0))
-    schedulers = {name: BackendScheduler(backend) for name, backend in config.backends.items()}
+    schedulers = {name: BackendScheduler(backend, config.priorities)
+                  for name, backend in config.backends.items()}
     for scheduler in schedulers.values():
         await scheduler.start()
 
@@ -646,7 +863,16 @@ async def create_app(config: Config) -> web.Application:
     app["started"] = time.monotonic()
     # Plain counters, incremented where the event happens; preemptions live on
     # the schedulers (where preempt.set() fires) and are summed for display.
+    # `accepted_p<n>` exist for the exposed priority levels only, and per-key
+    # accepts live beside them (names, never key values).
     app["counters"] = {key: 0 for key in COUNTER_KEYS if key != "preemptions"}
+    for level in config.priorities:
+        app["counters"][f"accepted_p{level}"] = 0
+    app["key_counters"] = {}
+    # Display-only traffic tags: last-seen origin labels per key, lifetime
+    # accepts per User-Agent ("" = the client sent none).
+    app["key_labels"] = {}
+    app["ua_counters"] = {}
 
     app.router.add_get("/", handle_index)
     app.router.add_get("/stats", handle_stats)

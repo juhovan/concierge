@@ -463,7 +463,7 @@ def test_landing_page_carries_a_paste_ready_agent_directions_block(rig):
             for name, target in ALIAS_CONFIG["aliases"].items():
                 assert f"#   {name:<{width}} -> {target}" in block, name
             # Abyss is cancel-capable and preemptable, so the block may say so.
-            assert "preempts running background work" in block
+            assert "preempts running worse-priority work" in block
             assert "abyss" in block
             # Progressive enhancement: a copy button, and a <pre> that stands
             # on its own.
@@ -597,9 +597,12 @@ def test_landing_page_and_stats_require_the_bearer_token(rig):
 
 EXPECTED_BACKEND_KEYS = {"name", "base_url", "limit", "cancel", "resume", "preempt",
                          "pause_bg_during_chat", "completions", "running", "queues",
-                         "bg_paused"}
+                         "by_priority", "by_key", "bg_paused"}
 EXPECTED_REQUEST_KEYS = {"accepted_chat", "accepted_bg", "finished_ok", "failed_upstream",
-                         "abandoned_client", "preemptions", "resumptions"}
+                         "abandoned_client", "preemptions", "resumptions",
+                         "accepted_p1", "accepted_p2", "accepted_p3", "accepted_p4",
+                         "accepted_p5"}
+EXPECTED_BY_PRIORITY = {str(level): {"in_flight", "queued"} for level in (1, 2, 3, 4, 5)}
 
 
 def test_stats_shape_matches_the_landing_page_contract(rig):
@@ -610,7 +613,8 @@ def test_stats_shape_matches_the_landing_page_contract(rig):
             response = await r.client.get("/stats", headers=r.headers())
             assert response.status == 200
             stats = await response.json()
-            assert set(stats) == {"version", "uptime_seconds", "requests", "backends", "aliases"}
+            assert set(stats) == {"version", "uptime_seconds", "requests", "by_priority",
+                                  "by_key", "by_user_agent", "backends", "aliases"}
             assert stats["version"]
             assert stats["uptime_seconds"] >= 0
             assert set(stats["requests"]) == EXPECTED_REQUEST_KEYS
@@ -622,7 +626,11 @@ def test_stats_shape_matches_the_landing_page_contract(rig):
             assert backend["name"] == "abyss" and backend["limit"] == 1
             assert backend["cancel"] == "strata_cancel"
             assert backend["running"] == []
-            assert backend["queues"] == {"chat": 0, "resume": 0, "bg": 0}
+            assert backend["queues"] == {"resume": 0}
+            assert (set(backend["by_priority"]) == set(EXPECTED_BY_PRIORITY)
+                    and all(set(v) == EXPECTED_BY_PRIORITY[k]
+                            for k, v in backend["by_priority"].items()))
+            assert all(set(v) == {"in_flight", "queued"} for v in backend["by_key"].values())
         finally:
             await r.close()
 
@@ -724,17 +732,22 @@ def test_snapshot_reports_queue_depth_while_the_upstream_is_busy(rig):
             snap = scheduler.snapshot()
             assert len(snap["running"]) == 1
             assert snap["running"][0]["lane"] == "bg"
+            assert snap["running"][0]["priority"] == 5
             assert snap["running"][0]["model"] == "abyss/fake-model"
             assert snap["running"][0]["started"] is True
-            assert snap["queues"] == {"chat": 0, "resume": 0, "bg": 0}
+            assert snap["queues"] == {"resume": 0}
+            assert snap["by_priority"]["5"] == {"in_flight": 1, "queued": 0}
 
             chat_task = asyncio.create_task(
                 r.client.post("/v1/chat/completions", json=chat_body(),
                               headers=r.headers(), timeout=15))
-            while scheduler.snapshot()["queues"]["chat"] != 1:
+            while scheduler.snapshot()["by_priority"]["1"]["queued"] != 1:
                 await asyncio.sleep(0.01)
             snap = scheduler.snapshot()
-            assert snap["queues"] == {"chat": 1, "resume": 0, "bg": 0}
+            assert snap["by_priority"] == {"1": {"in_flight": 0, "queued": 1},
+                                           "5": {"in_flight": 1, "queued": 0},
+                                           **{str(level): {"in_flight": 0, "queued": 0}
+                                              for level in (2, 3, 4)}}
             assert len(snap["running"]) == 1
 
             r.fake.gate.set()  # the stalled job runs to its end, then the chat runs
@@ -743,7 +756,8 @@ def test_snapshot_reports_queue_depth_while_the_upstream_is_busy(rig):
             await asyncio.wait_for(bg_task, 15)
             snap = scheduler.snapshot()
             assert snap["running"] == []
-            assert snap["queues"] == {"chat": 0, "resume": 0, "bg": 0}
+            assert snap["queues"] == {"resume": 0}
+            assert snap["by_priority"]["1"] == {"in_flight": 0, "queued": 0}
         finally:
             await r.close()
 
@@ -862,7 +876,10 @@ def test_background_submissions_wait_while_a_chat_holds_a_two_slot_backend(rig):
             stats = await stats_backends_of(r)
             assert stats["pause_bg_during_chat"] is True
             assert stats["bg_paused"] is True
-            assert stats["queues"] == {"chat": 0, "resume": 0, "bg": 2}
+            assert stats["queues"] == {"resume": 0}
+            assert stats["by_priority"]["1"]["in_flight"] == 1
+            assert stats["by_priority"]["5"]["queued"] == 2
+            assert [j["priority"] for j in stats["running"]] == [1]
             assert [j["lane"] for j in stats["running"]] == ["chat"]
 
             r.fake.gate.set()  # the chat ends; only now may the bg queue drain
@@ -899,7 +916,10 @@ def test_pause_bg_during_chat_false_runs_background_alongside_the_chat(rig):
             stats = await stats_backends_of(r)
             assert stats["pause_bg_during_chat"] is False
             assert stats["bg_paused"] is False  # a chat runs, and nothing is held off
-            assert stats["queues"] == {"chat": 0, "resume": 0, "bg": 0}
+            assert stats["queues"] == {"resume": 0}
+            assert stats["by_priority"] == {
+                "1": {"in_flight": 1, "queued": 0},  # the stalled chat still runs
+                **{str(level): {"in_flight": 0, "queued": 0} for level in (2, 3, 4, 5)}}
 
             r.fake.gate.set()
             assert (await asyncio.wait_for(chat_task, 15)).status == 200
@@ -922,7 +942,7 @@ def test_a_queued_background_job_starts_on_the_release_that_frees_the_chat(rig):
             await asyncio.wait_for(r.fake.produced.wait(), 5)
             job = bg_task(r)
             scheduler = r.router.app["schedulers"]["abyss"]
-            while scheduler.snapshot()["queues"]["bg"] != 1:
+            while scheduler.snapshot()["by_priority"]["5"]["queued"] != 1:
                 await asyncio.sleep(0.01)
             assert scheduler.snapshot()["bg_paused"] is True
 
@@ -949,7 +969,7 @@ def test_single_slot_backend_serialises_a_new_background_job_behind_the_chat(rig
             await asyncio.wait_for(r.fake.produced.wait(), 5)
             job = bg_task(r)
             scheduler = r.router.app["schedulers"]["abyss"]
-            while scheduler.snapshot()["queues"]["bg"] != 1:
+            while scheduler.snapshot()["by_priority"]["5"]["queued"] != 1:
                 await asyncio.sleep(0.01)
             assert scheduler.snapshot()["bg_paused"] is True
             assert len(scheduler.snapshot()["running"]) == 1
@@ -959,7 +979,7 @@ def test_single_slot_backend_serialises_a_new_background_job_behind_the_chat(rig
             # Only now does the queued bg job get its turn, and it still gets it.
             assert (await asyncio.wait_for(job, 15)).status == 200
             assert len(r.fake.requests) == 2
-            assert scheduler.snapshot()["queues"] == {"chat": 0, "resume": 0, "bg": 0}
+            assert scheduler.snapshot()["queues"] == {"resume": 0}
         finally:
             await r.close()
 

@@ -1,4 +1,13 @@
-"""Per-backend admission control: in-flight limit, chat-before-background, preemption."""
+"""Per-backend admission control: in-flight limit, priority-ordered admission, preemption.
+
+Priority model: one queue per exposed priority level (1 = highest, 5 =
+lowest; `Config.priorities` selects which levels exist). Admission is
+strictly by level — a job at priority `p` is never admitted ahead of a
+waiting job at a strictly higher priority — and `limit` is shared across all
+levels. A waiting job at `p` may preempt running jobs at strictly lower
+priorities (higher numbers) on a cancel-capable backend; resumed segments
+keep the high-priority carve-out they always had (see `_pick`).
+"""
 
 from __future__ import annotations
 
@@ -7,16 +16,27 @@ import time
 import uuid
 from collections import deque
 
-from .config import Backend
+from .config import DEFAULT_PRIORITIES, Backend
 from .sse import Accumulator
 
 
 class Job:
-    """One client request. Background jobs may be preempted and resumed in place."""
+    """One client request. Jobs below the top priority may be preempted and
+    resumed in place; `priority` (1 = highest) is resolved per request in the
+    auth middleware (header > `/bg` path > key default), `key_name` attributes
+    it to the named API key that authenticated it."""
 
     def __init__(self, lane: str, backend: Backend, body: dict, model: str, upstream_model: str,
-                 session_header: str | None) -> None:
+                 session_header: str | None, priority: int = 3,
+                 key_name: str | None = None,
+                 user_agent: str = "", client_id: str = "") -> None:
         self.lane = lane
+        self.priority = priority
+        self.key_name = key_name
+        # Display-only origin tags (truncated request headers, captured in the
+        # middleware): never auth, never priority, only traffic labelling.
+        self.user_agent = user_agent
+        self.client_id = client_id
         self.backend = backend
         self.body = body
         self.model = model
@@ -41,8 +61,11 @@ class Job:
 
     @property
     def preemptable(self) -> bool:
+        # "bg-only" generalized: never the top exposed level (the scheduler's
+        # floor, set at submit), and the engine must be able to cancel a
+        # segment in flight.
         return (
-            self.lane == "bg"
+            self.priority > self._priority_floor()
             and self.backend.preempt
             and self.backend.can_cancel
             and self.started
@@ -50,42 +73,62 @@ class Job:
             and not self.segment_finished
         )
 
+    def _priority_floor(self) -> int:
+        return self.scheduler.floor if self.scheduler is not None else 1
+
 
 class BackendScheduler:
     """Admits jobs to one backend.
 
-    Order: chat, resumed background, queued background. When every slot is busy
-    with preemptable background work, a waiting chat preempts one.
+    Order: strictly by priority level (lowest number first), with the resumed
+    queue sitting directly below the top queue: a resumed segment continues an
+    answer the client has already seen part of, so — exactly like the old
+    chat > resume > bg order — it keeps flowing at a high priority instead of
+    queueing with new submissions. `limit` counts slots across all levels.
 
-    With `backend.pause_bg_during_chat` (the default) a running chat also holds
-    the *new-submission* background queue: while any chat occupies a slot,
-    nothing from `_bg` is admitted, so an interactive request gets the engine's
-    full concurrency and token rate instead of splitting them. Two deliberate
-    limits, both easy to flip here if the tradeoff changes:
+    With `backend.pause_bg_during_chat` (the default) the generalization of
+    "a running chat holds back new background submissions" is: while any new
+    job at priority `p` occupies a slot, no *new* submission at a strictly
+    worse level (higher number) is admitted on this backend, even into a free
+    slot; at/better levels and resumed segments are never held, and a job can
+    never wait behind the gate for its own level or a better one. When the
+    best running job sits at the top level this is precisely the old "pause bg
+    while a chat runs". The two original limits carry over: jobs already
+    generating are not stopped (that is the `preempt` path, and a running job
+    already holds its slot — pausing it wins nothing), and the gate only ever
+    holds back work strictly below what is running, so it cannot deadlock; at
+    the top floor the scan is uncut and with `limit: 1` it is a no-op.
 
-    * Jobs already generating are not stopped. Cancelling mid-stream needs a
-      cancel-capable engine (that is the `preempt` path below), and a running
-      job already holds its slot — pausing it changes nothing for the chat.
-    * `_resume` keeps flowing. A resumed segment continues an answer the client
-      has already seen part of, so it finishes work that started rather than
-      being a new bg submission; parking it would hold a partial answer for the
-      whole chat. This also leaves the preempt/resume seam exactly as before,
-      which is what a single-slot preemptable backend relies on.
-
-    A chat can never wait on the paused queue — it is picked first — and with
-    `limit: 1` the gate is a no-op (the chat fills the only slot anyway): the
-    gate only skips `_bg`, it never blocks admission of anything else.
+    Preemption: when every slot is busy, the best level that has a waiting
+    *new* job (never the resume queue — a resumed segment is continuing work,
+    not competing for an engine, and the old scheduler never preempted for it)
+    — provided the pause gate does not hold it back — preempts every running
+    job of a strictly worse priority, on a cancel-capable backend. A job the
+    gate holds back does not preempt: its victim's slot would go straight to
+    it, which would defeat the gate — the gate's whole point is that this work
+    waits while better-priority work runs.
     """
 
-    def __init__(self, backend: Backend) -> None:
+    def __init__(self, backend: Backend, priorities: tuple[int, ...] = DEFAULT_PRIORITIES) -> None:
         self.backend = backend
+        self.levels: tuple[int, ...] = tuple(sorted(priorities))
         self._cond = asyncio.Condition()
         self._running: list[Job] = []
-        self._chat: deque[Job] = deque()
+        self._q: dict[int, deque[Job]] = {level: deque() for level in self.levels}
         self._resume: deque[Job] = deque()
-        self._bg: deque[Job] = deque()
         self._task: asyncio.Task | None = None
         self.preemptions = 0  # preempt.set() triggers; the landing page counter
+
+    @property
+    def floor(self) -> int:
+        """The best (lowest number) exposed priority level."""
+        return self.levels[0]
+
+    def level_for(self, priority: int) -> int:
+        """The exposed level nearest `priority` (ties favour the better
+        urgency). A request may name a level this deployment does not expose;
+        snapping keeps admission, stats and queues on one set of keys."""
+        return min(self.levels, key=lambda level: (abs(level - priority), level))
 
     async def start(self) -> None:
         self._task = asyncio.create_task(self._loop(), name=f"concierge-sched-{self.backend.name}")
@@ -102,17 +145,16 @@ class BackendScheduler:
         """Queue the job. The caller waits on `job.admit` (or a heartbeat loop)."""
         # A resumed segment reuses the job object, whose `admit` is still set from
         # the segment that was preempted. Clear it before queueing, or the waiter
-        # returns at once and the segment runs beside the chat that took the slot
+        # returns at once and the segment runs beside the job that took the slot
         # (and an admission after release leaks the slot).
         job.admit.clear()
         job.scheduler = self
+        job.priority = self.level_for(job.priority)
         async with self._cond:
             if job.resuming:
                 self._resume.append(job)
-            elif job.lane == "chat":
-                self._chat.append(job)
             else:
-                self._bg.append(job)
+                self._q[job.priority].append(job)
             self._cond.notify_all()
 
     async def release(self, job: Job) -> None:
@@ -129,7 +171,7 @@ class BackendScheduler:
     async def _loop(self) -> None:
         async with self._cond:
             while True:
-                self._preempt_background()
+                self._preempt_lower_priority()
                 if len(self._running) < self.backend.limit:
                     job = self._pick()
                     if job is not None:
@@ -138,47 +180,103 @@ class BackendScheduler:
                         continue
                 await self._cond.wait()
 
-    def _chat_running(self) -> bool:
-        """A chat occupies a slot right now (its generation may be in flight)."""
-        return any(job.lane == "chat" for job in self._running)
+    def _pause_floor(self) -> int | None:
+        """The best priority among running new jobs; while one runs, strictly
+        worse levels are held off new submissions (see the class docstring).
+        None when nothing gates."""
+        if not self.backend.pause_bg_during_chat:
+            return None
+        running = [job.priority for job in self._running if not job.resuming]
+        return min(running) if running else None
 
     def bg_paused(self) -> bool:
-        """New background jobs are held off because a chat is running."""
-        return self.backend.pause_bg_during_chat and self._chat_running()
+        """The pause gate is actively holding: a running new job sits at a
+        level better than the worst exposed one, so strictly worse
+        submissions are being kept off. Named for its origin (a chat held
+        bg); with only the worst level running nothing can be held back, so
+        it reads False exactly as the two-lane page did."""
+        gate = self._pause_floor()
+        return gate is not None and gate < self.levels[-1]
 
-    def _preempt_background(self) -> None:
-        if not self._chat:
-            return
+    def _waiting_level(self, gate: int | None) -> int | None:
+        """Best level with a waiting (new, not resumed) job that the pause
+        gate does not hold back."""
+        for level in self.levels:
+            if gate is not None and level > gate:
+                break
+            if self._q[level]:
+                return level
+        return None
+
+    def _preempt_lower_priority(self) -> None:
         if len(self._running) < self.backend.limit:
             return
-        for job in self._running:
-            if job.preemptable and not job.preempt.is_set():
-                job.preempt.set()
-                self.preemptions += 1  # counted once per trigger, on the set() transition
+        waiting = self._waiting_level(self._pause_floor())
+        if waiting is None:
+            return
+        victims = sorted((job for job in self._running
+                          if job.preemptable and not job.preempt.is_set()
+                          and job.priority > waiting),
+                         key=lambda job: -job.priority)
+        # Preempt every eligible victim (least urgent first), exactly as the
+        # two-lane scheduler cancelled all running bg for a waiting chat.
+        for victim in victims:
+            victim.preempt.set()
+            self.preemptions += 1  # counted once per trigger, on the set() transition
 
     def snapshot(self) -> dict:
-        """Current running jobs, queue depths, and whether the background queue
-        is gated by a running chat; no lock — the event loop reads these fields
-        between scheduler steps, which is fine for a status page."""
+        """Current running jobs, per-priority in-flight/queued depths, and
+        whether the pause gate is holding; no lock — the event loop reads
+        these fields between scheduler steps, which is fine for a status
+        page."""
+        by_priority: dict[str, dict[str, int]] = {
+            str(level): {"in_flight": sum(job.priority == level for job in self._running),
+                         "queued": len(self._q[level])}
+            for level in self.levels
+        }
+        by_key: dict[str, dict[str, int]] = {}
+        by_user_agent: dict[str, dict[str, int]] = {}
+
+        def tally(job: Job, field: str) -> None:
+            entry = by_key.setdefault(job.key_name or "?", {"in_flight": 0, "queued": 0})
+            entry[field] += 1
+            bucket = by_user_agent.setdefault(job.user_agent, {"in_flight": 0, "queued": 0})
+            bucket[field] += 1
+
+        for job in self._running:
+            tally(job, "in_flight")
+        for queue in self._q.values():
+            for job in queue:
+                tally(job, "queued")
         return {
             "running": [
-                {"model": job.model, "lane": job.lane, "preempted": job.preempted,
+                {"model": job.model, "lane": job.lane, "priority": job.priority,
+                 "key": job.key_name, "preempted": job.preempted,
                  "resuming": job.resuming, "started": job.started}
                 for job in self._running
             ],
-            "queues": {"chat": len(self._chat), "resume": len(self._resume),
-                       "bg": len(self._bg)},
+            # The resume queue is not a priority level: it is the preempt/resume
+            # seam, and it keeps its own counter exactly as the landing page had.
+            "queues": {"resume": len(self._resume)},
+            "by_priority": by_priority,
+            "by_key": by_key,
+            "by_user_agent": by_user_agent,
             "bg_paused": self.bg_paused(),
         }
 
     def _pick(self) -> Job | None:
-        # `_bg` last, and skipped entirely while a chat runs (see the class
-        # docstring). `_resume` is not gated: it finishes a segment that
-        # already started. The chat queue is checked first, so a waiting chat
-        # is never delayed by the gate — the pause can only ever hold bg work.
-        queues = (self._chat, self._resume) if self.bg_paused() else (
-            self._chat, self._resume, self._bg)
-        for queue in queues:
-            if queue:
-                return queue.popleft()
+        # Strict priority order, `_resume` right below the top queue and never
+        # gated (it finishes a segment that already started). The pause gate
+        # cuts the scan short at the best running level, so a waiting job can
+        # never be held by a strictly worse running job, and the gate can only
+        # ever hold back work below what is already running (the gate is an
+        # exposed level, so the scan always reaches the floor before the cut).
+        gate = self._pause_floor()
+        for level in self.levels:
+            if gate is not None and level > gate:
+                break
+            if self._q[level]:
+                return self._q[level].popleft()
+            if level == self.floor and self._resume:
+                return self._resume.popleft()
         return None

@@ -4,7 +4,8 @@ import pytest
 
 from conftest import make_backend
 
-from concierge.config import CANCEL_NONE, CANCEL_STRATA, ConfigError, parse_config
+from concierge.config import (CANCEL_NONE, CANCEL_STRATA, ApiKey, ConfigError,
+                              parse_config)
 
 
 def raw(**overrides) -> dict:
@@ -129,9 +130,75 @@ def test_explicit_default_backend():
      "pause_bg_during_chat must be true or false"),
     ({"port": 70000}, "port out of range"),
 ])
+
+
 def test_rejects(overrides, message):
     with pytest.raises(ConfigError, match=message):
         parse_config(raw(**overrides))
+
+
+def test_priority_levels_parse_validate():
+    assert parse_config(raw(priorities=[1, 3, 5])).priorities == (1, 3, 5)
+    # Unsorted input is exposed sorted; the scheduler depends on that.
+    assert parse_config(raw(priorities=[5, 1])).priorities == (1, 5)
+    # The two-lane model as the degenerate config.
+    assert parse_config(raw(priorities=[1, 5])).priorities == (1, 5)
+
+
+@pytest.mark.parametrize("overrides,message", [
+    ({"priorities": []}, "non-empty list"),
+    ({"priorities": [0]}, "out of range"),
+    ({"priorities": [6]}, "out of range"),
+    ({"priorities": [1, 3, 3]}, "duplicate priority level"),
+    ({"priorities": ["chat"]}, "must be an integer"),
+    ({"priorities": [[1]]}, "must be an integer"),
+])
+def test_priority_levels_reject_junk(overrides, message):
+    with pytest.raises(ConfigError, match=message):
+        parse_config(raw(**overrides))
+
+
+def test_named_api_keys_parse_with_defaults():
+    config = parse_config(raw(api_keys=[
+        {"name": "ci", "key": "secret-ci", "priority": 2,
+         "origins": "build box + nightly summarizer"},
+        {"name": "laptop", "key": "secret-laptop"},
+    ]))
+    assert config.api_keys == (
+        ApiKey(name="ci", key="secret-ci", priority=2,
+               origins="build box + nightly summarizer"),
+        ApiKey(name="laptop", key="secret-laptop", priority=3, origins=""),
+    )
+    # The shared lane tokens keep working alongside named keys.
+    assert config.chat_api_key == "chat"
+
+
+@pytest.mark.parametrize("api_keys,message", [
+    ("not a list", "non-empty list"),
+    ([], "non-empty list"),
+    (["name: solo"], "must be a mapping"),
+    ([{"name": "solo"}], "key must be a non-empty string"),
+    ([{"key": "anon"}], "without a name"),
+    ([{"name": "dup", "key": "a"}, {"name": "dup", "key": "b"}], "duplicate api key name"),
+    ([{"name": "a", "key": "same"}, {"name": "b", "key": "same"}], "duplicates another entry"),
+    ([{"name": "x", "key": "k", "priority": 9}], "not an exposed level"),
+    ([{"name": "x", "key": "k", "priority": "chat"}], "must be an integer"),
+    ([{"name": "x", "key": "k", "origins": 7}], "origins must be a string"),
+])
+def test_named_api_keys_reject_junk(api_keys, message):
+    with pytest.raises(ConfigError, match=message):
+        parse_config(raw(api_keys=api_keys))
+
+
+def test_named_key_default_must_be_an_exposed_level():
+    # A default outside the exposed levels would silently snap, contradicting
+    # the file: rejected at load.
+    assert parse_config(raw(priorities=[1, 2],
+                            api_keys=[{"name": "ok", "key": "a", "priority": 2}],
+                            )).api_keys[0].priority == 2
+    with pytest.raises(ConfigError, match="not an exposed level"):
+        parse_config(raw(priorities=[1, 2],
+                         api_keys=[{"name": "nope", "key": "b", "priority": 4}]))
 
 
 def test_per_backend_overrides():
