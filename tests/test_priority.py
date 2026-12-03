@@ -322,6 +322,9 @@ def test_landing_priority_cells_track_live_state(rig):
             page = await (await r.client.get("/", headers=auth(CHAT_KEY))).text()
             assert '<span id="b0-p1-in">2</span> / <span id="b0-p1-q">0</span>' in page
             assert '<span id="b0-p3-in">0</span> / <span id="b0-p3-q">1</span>' in page
+            # The `all` totals row carries the ids the 5 s tick refreshes.
+            assert '<span id="all-p1-in">2</span> / <span id="all-p1-q">0</span>' in page
+            assert '<span id="all-p3-in">0</span> / <span id="all-p3-q">1</span>' in page
             stats = await (await r.client.get("/stats", headers=auth(CHAT_KEY))).json()
             assert stats["by_priority"]["1"] == {"in_flight": 2, "queued": 0}
             assert stats["by_priority"]["3"] == {"in_flight": 0, "queued": 1}
@@ -429,3 +432,32 @@ def test_missing_user_agent_buckets_as_none(rig):
             await r.close()
 
     run(scenario())
+
+
+def test_ua_bucket_map_is_bounded(rig):
+    """A flood of distinct User-Agents cannot grow the rollup without limit:
+    past MAX_UA_BUCKETS the oldest buckets make room, and /stats keeps
+    answering."""
+    from concierge.app import MAX_UA_BUCKETS
+
+    async def scenario():
+        r = rig()
+        await r.start()
+        try:
+            for i in range(MAX_UA_BUCKETS + 5):
+                response = await r.client.post("/v1/chat/completions", json=chat_body(),
+                                               headers=auth(CHAT_KEY,
+                                                            **{"User-Agent": f"flood-{i}"}))
+                assert response.status == 200
+            counters = r.router.app["ua_counters"]
+            assert len(counters) == MAX_UA_BUCKETS
+            assert "flood-0" not in counters and f"flood-{MAX_UA_BUCKETS + 4}" in counters
+            response = await r.client.get("/stats", headers=auth(CHAT_KEY))
+            assert response.status == 200
+            stats = await response.json()
+            assert len(stats["by_user_agent"]) == MAX_UA_BUCKETS
+        finally:
+            await r.close()
+
+    run(scenario())
+

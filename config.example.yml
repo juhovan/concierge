@@ -23,16 +23,19 @@ chat_api_key: "change-me"
 # exposed level. Default: all five; [1, 5] is the old two-lane model.
 priorities: [1, 2, 3, 4, 5]
 
-# Named bearer tokens for per-origin attribution. Each authenticates on any
-# path; its `name` carries in-flight / queued / accepted counters in /stats
-# and on the landing page (names only — a key value is never displayed).
-# `priority` defaults to 3 and must be an exposed level; `origins` is free
-# text for whoever holds the token. Names and key values must be unique.
-api_keys:
-  - name: build-box
-    key: "change-me-three"
-    priority: 4
-    origins: nightly indexing job on the build box
+# Named bearer tokens for per-origin attribution (OPTIONAL — the block below
+# is commented out so the default config stays the back-compat two-lane mode
+# described above). Uncomment to enable named keys: each then authenticates
+# on any path, and its `name` carries in-flight / queued / accepted counters
+# in /stats and on the landing page (names only — a key value is never
+# displayed). `priority` defaults to 3 and must be an exposed level; `origins`
+# is free text for whoever holds the token. Names and key values must be
+# unique. Generate real secrets; never commit them.
+#api_keys:
+#  - name: build-box
+#    key: "replace-with-a-generated-secret"
+#    priority: 4
+#    origins: nightly indexing job on the build box
 
 # Where `/v1/models` discovery results are cached, in seconds.
 models_cache_seconds: 60

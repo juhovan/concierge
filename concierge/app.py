@@ -560,8 +560,22 @@ def _count_accepted(app: web.Application, job: Job, scheduler: BackendScheduler)
     key_counters[name] = key_counters.get(name, 0) + 1
     # Last request seen per key, for the status page's "who uses this key".
     app["key_labels"][name] = {"user_agent": job.user_agent, "client_id": job.client_id}
+    _bump_ua(app, job.user_agent)
+
+
+# The UA header is attacker-controlled free text, so its bucket map is
+# bounded: at most this many distinct UAs are tracked, oldest-inserted first
+# out (dicts keep insertion order; updating a live bucket does not save it —
+# an attacker cannot pin the map with one hot UA anyway, and losing the
+# counts of stale buckets costs only display history).
+MAX_UA_BUCKETS = 200
+
+
+def _bump_ua(app: web.Application, ua: str) -> None:
     ua_counters: dict[str, int] = app["ua_counters"]
-    ua_counters[job.user_agent] = ua_counters.get(job.user_agent, 0) + 1
+    ua_counters[ua] = ua_counters.get(ua, 0) + 1
+    while len(ua_counters) > MAX_UA_BUCKETS:
+        ua_counters.pop(next(iter(ua_counters)))
 
 
 def _request_origin(request: web.Request) -> str:
@@ -672,8 +686,10 @@ def _stats_payload(app: web.Application) -> dict:
             "bg_paused": snap["bg_paused"],
             "queues": snap["queues"],
             "by_priority": snap["by_priority"],
-            "by_key": {name_: dict(entry, accepted=app["key_counters"].get(name_, 0))
-                       for name_, entry in snap["by_key"].items()},
+            # Per-backend view is LIVE counts only; `accepted` is a lifetime
+            # app counter, merged per backend it would double-count a key's
+            # accepts across every backend (the global `by_key` owns it).
+            "by_key": snap["by_key"],
         })
     return {
         "version": __version__,

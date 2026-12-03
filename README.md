@@ -253,9 +253,9 @@ The page shows:
   share one token (`(none)` when the client sent none). These tags are
   display-only labels — attacker-controlled text, sanitized and escaped —
   never consulted for auth or priority; the key remains the only identity.
-- live counters — accepted per lane and per level, finished ok / failed
-  upstream / abandoned client, preemptions triggered, resumptions started —
-  plus uptime;
+- live counters — accepted per lane, finished ok / failed upstream / abandoned
+  client, preemptions triggered, resumptions started — plus uptime (the
+  per-level `accepted_p<n>` counters are `/stats`-only, not on the page);
 - copy-paste curl examples for a chat and a background request.
 
 Everything is rendered server-side, so the page works with JavaScript

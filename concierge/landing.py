@@ -107,6 +107,11 @@ _SCRIPT = """
             put("b" + i + "-p" + level + "-q", e.queued);
           }
         });
+        for (var level in (s.by_priority || {})) {
+          var g = s.by_priority[level];
+          put("all-p" + level + "-in", g.in_flight);
+          put("all-p" + level + "-q", g.queued);
+        }
         var keys = document.getElementById("keys-body");
         if (keys) {
           keys.textContent = "";
@@ -342,8 +347,9 @@ def _priorities(config: Config, schedulers: dict[str, BackendScheduler]) -> str:
             acc["in_flight"] += entry["in_flight"]
             acc["queued"] += entry["queued"]
     total_cells = "".join(
-        f'<td class="num">{totals.get(str(level), _ZERO)["in_flight"]}'
-        f' / {totals.get(str(level), _ZERO)["queued"]}</td>'
+        f'<td class="num"><span id="all-p{level}-in">'
+        f'{totals.get(str(level), _ZERO)["in_flight"]}</span>'
+        f' / <span id="all-p{level}-q">{totals.get(str(level), _ZERO)["queued"]}</span></td>'
         for level in config.priorities)
     rows = "".join(body) + f'<tr><td><b>all</b></td>{total_cells}</tr>'
     return ("<table><tr><th></th>" + head + "</tr>" + rows + "</table>"
