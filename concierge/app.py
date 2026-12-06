@@ -177,7 +177,13 @@ def _path_priority(path: str) -> int | None:
     except ValueError:
         return None
 
+
 def make_auth_middleware(config: Config):
+    """Bearer auth + priority resolution. Header validation precedes route
+    matching: a malformed X-Priority answers 400 even where the path itself
+    would 404, and an unknown /p<N>/ prefix is still authenticated first
+    (401 without a token, 404 with one)."""
+
     @web.middleware
     async def auth(request: web.Request, handler):
         path = request.path
@@ -427,10 +433,11 @@ async def _run_segment(job: Job, session: ClientSession, streamer: Streamer | No
     body = dict(job.body)
     body["model"] = job.upstream_model
     body["stream"] = True
-    # Resume registration keys on preemptibility (mirrors Job.preemptable and
-    # the scheduler floor), not on the deprecated lane: every job below the
-    # best exposed level can be preempted, so it registers upstream to be
-    # resumed/spliced instead of dropped when cancelled.
+    # Resume registration keys on preemptibility — `priority > floor`, the
+    # scheduler's own admission gate (see Job.preemptable) — not on the
+    # deprecated lane: every job below the best exposed level can be
+    # preempted, so it registers upstream to be resumed/spliced instead of
+    # dropped when cancelled.
     if job.priority > job.priority_floor and backend.resume:
         body["strata_resume"] = True
     if job.resuming:

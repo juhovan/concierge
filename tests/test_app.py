@@ -415,16 +415,23 @@ def test_preemption_cancels_resumes_and_splices_the_background_stream(rig):
 def test_landing_page_lists_endpoints_aliases_and_backends(rig):
     async def scenario():
         r = rig()
-        await r.start(config_overrides=dict(ALIAS_CONFIG))
+        await r.start(config_overrides={"aliases": ALIAS_CONFIG["aliases"],
+                                         "priorities": (2, 4)})
         try:
             response = await r.client.get("/", headers=r.headers())
             assert response.status == 200
             assert response.content_type == "text/html"
             page = await response.text()
             for path in ("/v1/models", "/v1/chat/completions", "/v1/completions",
-                         "/p1/v1/chat/completions", "/healthz", "/stats"):
+                         "/p2/v1/chat/completions", "/p4/v1",
+                         "/healthz", "/stats"):
                 assert path in page
-            assert "p5" in page  # the level paths render in the priority note
+            # The level paths render in the note; unexposed levels render
+            # nowhere — no /p1/, /p3/, /p5/ anywhere on the page.
+            for level in (2, 4):
+                assert f"/p{level}/…" in page
+            for unexposed in ("/p1/", "/p3/", "/p5/"):
+                assert unexposed not in page
             assert "architect" in page and "grunt" in page
             assert "abyss" in page
         finally:

@@ -191,18 +191,21 @@ def _uptime(seconds: float) -> str:
 def _cap(flag: bool) -> str:
     return "yes" if flag else "no"
 
+
 def _endpoints(config: Config) -> str:
     rows = "".join(
         f"<tr><td>{method}</td><td><code>{_e(path)}</code></td><td>{_e(what)}</td></tr>"
         for method, path, what in ENDPOINTS)
     level_paths = ", ".join(f"<code>/p{_e(level)}/…</code>" for level in config.priorities)
     return ("<table><tr><th></th><th>Path</th><th>What</th></tr>" + rows + "</table>"
-            '<p class="mut">Priority: a level <code>1</code>–<code>5</code> (1 = highest), '
-            "from the <code>X-Priority</code> header, the path prefix ("
-            + level_paths + ") — the same endpoints under "
-            "<code>/p&lt;level&gt;/…</code>, or the default of the API key used. "
-            "Every endpoint except <code>/healthz</code> needs "
-            "<code>Authorization: Bearer …</code>.</p>")
+            '<p class="mut">Priority: a level <code>'
+            f'{_e(config.priorities[0])}</code>–<code>{_e(config.priorities[-1])}</code>'
+            " (lowest number = highest), from the <code>X-Priority</code> header, "
+            "the path prefix (" + level_paths + ") on the API paths "
+            "(<code>/v1/models</code> and both completions endpoints), or the "
+            "default of the API key used. The API paths all need "
+            "<code>Authorization: Bearer …</code>; <code>/healthz</code> stays open.</p>")
+
 
 def _directions(config: Config, origin: str) -> str:
     """One fenced, paste-ready directions block for a coding agent's config.
@@ -216,6 +219,7 @@ def _directions(config: Config, origin: str) -> str:
     line to a block that agents read and copy line by line.
     """
     levels = ", ".join(str(level) for level in config.priorities)
+    worst = config.priorities[-1]
     lines = [
         "# concierge - one OpenAI-compatible endpoint for the local engines.",
         f"#   priority: 1 (highest) .. 5 (lowest); exposed levels: {levels}",
@@ -268,7 +272,7 @@ def _directions(config: Config, origin: str) -> str:
         "#     -H \"X-Priority: 1\" \\",
         f"#     -d {_json_arg(payload)}",
         "#   (or post the same body to /p<level>/v1/chat/completions for a",
-        "#    fixed level: the SDK base_url /p5/v1 always admits at level 5)",
+        f"#    fixed level: the SDK base_url {origin}/p{worst}/v1 always admits at level {worst})",
         "#",
         "# Python (openai SDK):",
         f'#   client = OpenAI(base_url="{origin}/v1", api_key=os.environ["LLM_TOKEN"])',
@@ -434,9 +438,7 @@ def _curl(config: Config) -> str:
             "the full origin; replace <code>$CONCIERGE_API_KEY</code> with your token. "
             "Address a fixed priority level by prefixing the path with "
             "<code>/p&lt;level&gt;</code>, e.g. "
-            "<code>/p1/v1/chat/completions</code>.</p>")
-
-
+            f"<code>/p{config.priorities[0]}/v1/chat/completions</code>.</p>")
 
 
 def render_index(config: Config, schedulers: dict[str, BackendScheduler],

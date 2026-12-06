@@ -23,8 +23,8 @@ from .sse import Accumulator
 class Job:
     """One client request. Jobs below the top priority may be preempted and
     resumed in place; `priority` (1 = highest) is resolved per request in the
-    auth middleware (header > `/bg` path > key default), `key_name` attributes
-    it to the named API key that authenticated it."""
+    auth middleware (header > `/p<N>` path level > key default), `key_name`
+    attributes it to the named API key that authenticated it."""
 
     def __init__(self, lane: str, backend: Backend, body: dict, model: str, upstream_model: str,
                  session_header: str | None, priority: int = 3,

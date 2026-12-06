@@ -19,9 +19,12 @@ The app is aiohttp, single-file-per-concern, no database. Endpoints:
 | `POST /p<N>/v1/chat/completions` | the path prefix selects level `N` |
 
 `GET /v1/models` and `POST /v1/completions` (only on backends that set
-`completions: true`) exist in both spellings — plain and `/p<N>/…` — as does
-everything else. `GET /healthz` is open (no auth), and `GET /` (landing page)
-plus `GET /stats` are the informational pair (see "Landing page and stats").
+`completions: true`) exist in both spellings — plain and `/p<N>/…`. The
+prefix is scoped to the API paths only: `/healthz`, `/` (landing page) and
+`/stats` take no `/p<N>/` prefix. `GET /healthz` is open (no auth), and
+`GET /` plus `GET /stats` are the informational pair (see "Landing page and
+stats").
+
 Only the exposed levels are routed under `/p<N>/`: a request on an
 unexposed or unknown level prefix (`/p9/…` when the levels are 1..5) is a
 **404**, never a silent fallback to another level.
@@ -263,13 +266,15 @@ The page shows:
 Everything is rendered server-side, so the page works with JavaScript
 disabled; a small inline script then refreshes the numbers from `/stats`
 every ~5 s. `/stats` answers
-`{version, uptime_seconds, requests: {accepted_p1..accepted_p5, finished_ok,
-failed_upstream, abandoned_client, preemptions, resumptions, …}, by_priority:
+`{version, uptime_seconds, requests: {accepted_chat, accepted_bg (legacy,
+the old two-lane spelling), accepted_p1..accepted_p5, finished_ok,
+failed_upstream, abandoned_client, preemptions, resumptions}, by_priority:
 {"<level>": {in_flight, queued}}, by_key: {name: {in_flight, queued,
 accepted, user_agent, client_id}}, by_user_agent: {"<user-agent>": {in_flight,
 queued, accepted}}, backends: [{name, base_url, limit, cancel, resume,
-preempt, completions, running: [{model, priority, key, preempted, resuming,
-started}], queues: {resume}, by_priority: {…}, by_key: {…}}], aliases: {…}}`.
+preempt, pause_bg_during_chat, completions, running: [{model, lane, priority,
+key, preempted, resuming, started}], queues: {resume}, by_priority: {…},
+by_key: {…}, bg_paused}], aliases: {…}}`.
 `version` comes from `concierge.__version__`.
 
 **Auth:** `/` and `/stats` sit behind the same bearer middleware as `/v1/*` —
