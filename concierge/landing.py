@@ -203,8 +203,9 @@ def _endpoints(config: Config) -> str:
             " (lowest number = highest), from the <code>X-Priority</code> header, "
             "the path prefix (" + level_paths + ") on the API paths "
             "(<code>/v1/models</code> and both completions endpoints), or the "
-            "default of the API key used. The API paths all need "
-            "<code>Authorization: Bearer …</code>; <code>/healthz</code> stays open.</p>")
+            "default of the API key used. The API paths, <code>/</code> and "
+            "<code>/stats</code> all need <code>Authorization: Bearer …</code>; "
+            "<code>/healthz</code> stays open.</p>")
 
 
 def _directions(config: Config, origin: str) -> str:
