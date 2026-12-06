@@ -1,26 +1,30 @@
 """OpenAI-compatible front door: model aliases plus 5-level priority admission.
 
 Priorities: every request resolves to a level 1..5 (1 = highest). First
-match wins: a well-formed `X-Priority` header (`1`..`5`, legacy `chat`->1 /
-`background`->5) > the `/bg/...` path (background default = 5) > the default
-priority of the API key that authenticated the request (named keys, or the
-implicit `chat`/`bg` identities) > 3. A malformed non-empty `X-Priority` is a
-400 — a client that set the header but got it wrong must hear about it.
+match wins: a well-formed `X-Priority` header (`1`..`5`) > the `/p<N>/...`
+path prefix (level N; only the exposed levels are routed, so an unknown or
+unexposed prefix is a 404, never a silent fallback) > the default priority
+of the API key that authenticated the request (named keys, or the implicit
+identities) > 3. A malformed non-empty `X-Priority` is a 400 — a client
+that set the header but got it wrong must hear about it. The deprecated
+two-lane spellings (`/bg/...` paths, the legacy `chat`/`background` header
+values, `bg_api_key`) still map to levels 1 and 5 for one release.
 
 Named keys (`api_keys` in the config) attribute every request to its origin:
 requests authenticated with the same shared token behind the nginx edge are
 otherwise indistinguishable, because the peer address is the proxy's. Each
 key's name shows up in `/stats` (`by_key`) and on the landing page; the key
-VALUE never appears on either. Without `api_keys`, auth behaves exactly as
-in the two-lane days: `chat_api_key` guards the normal paths, `bg_api_key`
-the `/bg/...` ones, and priority comes from path/header alone.
+VALUE never appears on either. Without `api_keys`, auth keeps the original
+rule: the chat token guards the normal paths and the (deprecated) lane
+token the lane paths, and priority comes from header/path alone.
 
 Per backend there is an in-flight limit shared across levels and one queue
 per level; on a backend that can cancel (`strata_cancel`) a waiting job
 preempts running work at a strictly lower priority, then that work is
-resumed and spliced into one continuous stream. Preemption/resume
-registration (`strata_resume`) stays tied to the background lane — the
-`/bg/...` paths or the legacy `X-Priority: background` header.
+resumed and spliced into one continuous stream. Cancel/resume registration
+(`strata_resume`) keys on preemptibility — every job below the best exposed
+level registers — so preempted work is spliced, not dropped, whatever path
+spelling carried it.
 
 `aliases` in the config maps stable client-facing model ids (`architect`) to a
 `<backend>/<model>` target, so repointing an alias needs no client change. An
@@ -28,8 +32,8 @@ exact alias hit always resolves; with `aliases` configured, a bare unknown name
 is a 404 instead of silently landing on the default backend.
 
 Every upstream completion is requested with `stream: true`, even when the client
-asked for a non-streaming response: that is what makes a background job
-cancellable and spliceable. A background answer on a `strata_resume` backend is
+asked for a non-streaming response: that is what makes a preemptible job
+cancellable and spliceable. Such an answer on a `strata_resume` backend is
 parked with `POST /v1/strata/cancel` and resumed by re-sending the original
 request plus the partial assistant turn.
 """
@@ -153,6 +157,26 @@ def _client_label(raw: str | None, limit: int) -> str:
     return collapsed[:limit].rstrip() if len(collapsed) > limit else collapsed
 
 
+def _path_priority(path: str) -> int | None:
+    """The priority level a `/p<N>/...` prefix names, or None for no prefix.
+
+    Only the exposed levels are ever routed (see `create_app`), so a
+    well-formed prefix here is always an exposed level; `/p9/...` with levels
+    1..5 matches no route and 404s — an unexposed level never falls back
+    silently.
+    """
+    if not path.startswith("/p"):
+        return None
+    index = 2
+    while index < len(path) and path[index].isdigit():
+        index += 1
+    if index == 2 or index >= len(path) or path[index] != "/":
+        return None
+    try:
+        return int(path[2:index])
+    except ValueError:
+        return None
+
 def make_auth_middleware(config: Config):
     @web.middleware
     async def auth(request: web.Request, handler):
@@ -164,18 +188,19 @@ def make_auth_middleware(config: Config):
         identity = _identity(config, token) if token else None
         if identity is None:
             return error_response(401, "invalid api key", type_="authentication_error")
+        # Deprecated two-lane spelling, kept for one release: the lane now
+        # drives only the shared-token rule and the accepted_chat/accepted_bg
+        # counters; priority comes from the header, the path level, the key.
         lane = "chat"
         if path.startswith("/bg/"):
             lane = "bg"
         elif path.endswith("/completions") \
                 and (request.headers.get("X-Priority") or "").strip().lower() == "background":
-            # The legacy two-lane spelling still selects the background lane
-            # (and with it the strata_resume registration) on normal paths.
             lane = "bg"
         if not config.api_keys:
             # Full back-compat: with no named keys the token must match the
-            # lane's shared token exactly — the chat key never reaches /bg
-            # and the bg key never reaches the normal paths.
+            # lane's shared token exactly — the lane token never reaches the
+            # normal paths and the chat token never reaches the lane paths.
             expected = config.bg_api_key if lane == "bg" else config.chat_api_key
             if not hmac.compare_digest(token, expected):
                 return error_response(401, "invalid api key", type_="authentication_error")
@@ -184,14 +209,17 @@ def make_auth_middleware(config: Config):
             header_priority = _priority_header(request.headers.get("X-Priority"))
         except ValueError as exc:
             return error_response(400, str(exc))
-        # Priority: header > /bg path > the key's default. On a /bg path the
-        # explicit background intent beats a key default (that is what /bg
-        # means); on the normal paths the key default is the point of named
-        # keys, and the implicit chat identity keeps priority 1.
+        # Priority: header > path level (/p<N>/, and the legacy lane path's
+        # level) > the key's default. A path prefix's explicit intent beats a
+        # key default (that is what addressing a level means); on the plain
+        # paths the key default is the point of named keys.
+        path_priority = _path_priority(path)
+        if path_priority is None and lane == "bg":
+            path_priority = BG_IDENTITY_PRIORITY  # the legacy lane path == /p5
         if header_priority is not None:
             priority = header_priority
-        elif lane == "bg":
-            priority = BG_IDENTITY_PRIORITY
+        elif path_priority is not None:
+            priority = path_priority
         else:
             priority = identity.priority
         request["lane"] = lane
@@ -399,7 +427,11 @@ async def _run_segment(job: Job, session: ClientSession, streamer: Streamer | No
     body = dict(job.body)
     body["model"] = job.upstream_model
     body["stream"] = True
-    if job.lane == "bg" and backend.resume:
+    # Resume registration keys on preemptibility (mirrors Job.preemptable and
+    # the scheduler floor), not on the deprecated lane: every job below the
+    # best exposed level can be preempted, so it registers upstream to be
+    # resumed/spliced instead of dropped when cancelled.
+    if job.priority > job.priority_floor and backend.resume:
         body["strata_resume"] = True
     if job.resuming:
         messages = list(body.get("messages") or [])
@@ -878,10 +910,18 @@ async def create_app(config: Config) -> web.Application:
     app.router.add_get("/stats", handle_stats)
     app.router.add_get("/healthz", handle_health)
     app.router.add_get("/v1/models", handle_models)
-    app.router.add_get("/bg/v1/models", handle_models)
     app.router.add_post("/v1/chat/completions", handle_chat)
-    app.router.add_post("/bg/v1/chat/completions", handle_chat)
     app.router.add_post("/v1/completions", handle_completions)
+    # One route set per exposed level: /p<N>/... selects level N. An
+    # unexposed or malformed level prefix matches no route — a plain 404,
+    # never a silent fallback.
+    for level in config.priorities:
+        app.router.add_get(f"/p{level}/v1/models", handle_models)
+        app.router.add_post(f"/p{level}/v1/chat/completions", handle_chat)
+        app.router.add_post(f"/p{level}/v1/completions", handle_completions)
+    # Deprecated lane paths (identical to the worst level), one release.
+    app.router.add_get("/bg/v1/models", handle_models)
+    app.router.add_post("/bg/v1/chat/completions", handle_chat)
     app.router.add_post("/bg/v1/completions", handle_completions)
 
     async def cleanup(_app: web.Application) -> None:

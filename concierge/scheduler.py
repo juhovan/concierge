@@ -61,11 +61,10 @@ class Job:
 
     @property
     def preemptable(self) -> bool:
-        # "bg-only" generalized: never the top exposed level (the scheduler's
-        # floor, set at submit), and the engine must be able to cancel a
-        # segment in flight.
+        # Never the top exposed level (the scheduler's floor, set at submit),
+        # and the engine must be able to cancel a segment in flight.
         return (
-            self.priority > self._priority_floor()
+            self.priority > self.priority_floor
             and self.backend.preempt
             and self.backend.can_cancel
             and self.started
@@ -73,7 +72,11 @@ class Job:
             and not self.segment_finished
         )
 
-    def _priority_floor(self) -> int:
+    @property
+    def priority_floor(self) -> int:
+        """The best exposed level of the scheduler this job was submitted to
+        (1 before submit). A job below it is preemptible — the axis resume
+        registration keys on (see app._run_segment)."""
         return self.scheduler.floor if self.scheduler is not None else 1
 
 

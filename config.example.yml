@@ -8,29 +8,26 @@
 listen: 0.0.0.0
 port: 8080
 
-# Bearer tokens the router validates in constant time. They stay two
-# identities: chat_api_key's default priority is 1, bg_api_key's is 5 and it
-# owns the /bg/... lane (also reachable via `X-Priority: background`). While
-# `api_keys` below is unset, each token is accepted only on its lane's paths
-# — exactly the pre-priority behaviour.
+# Bearer token the router validates in constant time. Requests authenticated
+# with it default to priority 1 unless the request says otherwise (header or
+# /p<N>/ path). Prefer named `api_keys` below for per-origin attribution.
 chat_api_key: "change-me"
-# bg_api_key: "change-me-too"
 
 # The exposed priority levels: 1 (highest) .. 5 (lowest). A request resolves
-# to a level by the X-Priority header (1..5, or the legacy words `chat` -> 1
-# and `background` -> 5), else the /bg/ path (level 5), else the key's
-# default priority. Requests at an unlisted level snap to the nearest
-# exposed level. Default: all five; [1, 5] is the old two-lane model.
+# to a level by the X-Priority header (1..5), else the /p<N>/ path prefix
+# (only the exposed levels are routed; an unexposed prefix is a 404), else
+# the key's default priority. Requests naming an unlisted level via the
+# header snap to the nearest exposed level. Default: all five.
 priorities: [1, 2, 3, 4, 5]
 
 # Named bearer tokens for per-origin attribution (OPTIONAL — the block below
-# is commented out so the default config stays the back-compat two-lane mode
-# described above). Uncomment to enable named keys: each then authenticates
-# on any path, and its `name` carries in-flight / queued / accepted counters
-# in /stats and on the landing page (names only — a key value is never
-# displayed). `priority` defaults to 3 and must be an exposed level; `origins`
-# is free text for whoever holds the token. Names and key values must be
-# unique. Generate real secrets; never commit them.
+# is commented out so the default config stays the single shared token above).
+# Uncomment to enable named keys: each then authenticates on any path, and
+# its `name` carries in-flight / queued / accepted counters in /stats and on
+# the landing page (names only — a key value is never displayed). `priority`
+# defaults to 3 and must be an exposed level; `origins` is free text for
+# whoever holds the token. Names and key values must be unique. Generate real
+# secrets; never commit them.
 #api_keys:
 #  - name: build-box
 #    key: "replace-with-a-generated-secret"
@@ -63,7 +60,7 @@ backends:
     limit: 1                         # concurrent upstream requests
     cancel: strata_cancel            # none | strata_cancel
     resume: true                     # re-send after preemption (needs strata_cancel)
-    preempt: true                    # false keeps background jobs running
+    preempt: true                    # false keeps running jobs untouched
     pause_bg_during_chat: true       # while a better-priority job runs on
                                      # this backend, NEW worse-priority
                                      # submissions wait instead of taking a

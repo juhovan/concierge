@@ -16,12 +16,15 @@ The app is aiohttp, single-file-per-concern, no database. Endpoints:
 | Path | Priority |
 |---|---|
 | `POST /v1/chat/completions` | `X-Priority` header, else the API key's default |
-| `POST /bg/v1/chat/completions` | the background lane: level 5 |
+| `POST /p<N>/v1/chat/completions` | the path prefix selects level `N` |
 
-Both share `GET /v1/models` (and `/bg/v1/models`),
-`POST /v1/completions` (only on backends that set `completions: true`),
-`GET /healthz` (open, no auth), and the informational pair `GET /` (landing page)
-plus `GET /stats` (see "Landing page and stats").
+`GET /v1/models` and `POST /v1/completions` (only on backends that set
+`completions: true`) exist in both spellings — plain and `/p<N>/…` — as does
+everything else. `GET /healthz` is open (no auth), and `GET /` (landing page)
+plus `GET /stats` are the informational pair (see "Landing page and stats").
+Only the exposed levels are routed under `/p<N>/`: a request on an
+unexposed or unknown level prefix (`/p9/…` when the levels are 1..5) is a
+**404**, never a silent fallback to another level.
 
 ## Model aliases
 
@@ -35,7 +38,7 @@ aliases:
   config load (it can never route); the model part is **not** checked against
   the engine's `/v1/models`.
 - **Resolution order:** an exact alias hit always resolves to its
-  backend+model, with the usual lane/preemption rules of that backend. The
+  backend+model, with the usual preemption rules of that backend. The
   client keeps its own name everywhere (`response.model`, streamed chunks).
 - **Unknown alias → 404** `not_found_error` listing the available alias names.
   Once `aliases` is configured, the *bare* (no-slash) model namespace belongs
@@ -69,9 +72,8 @@ excludes `config.yml` so it can never bake into the image.
 | Field | Meaning |
 |---|---|
 | `listen`, `port` | Bind address (default `0.0.0.0:8080`) |
-| `chat_api_key` | Bearer token of the chat identity (default priority 1); compared with `hmac.compare_digest`, never forwarded upstream |
-| `bg_api_key` | Bearer token of the background identity (priority 5, the `/bg/…` lane); defaults to `chat_api_key` |
-| `priorities` | The exposed levels, a subset of `1..5` (default all five; `[1, 5]` reproduces the old two-lane model) |
+| `chat_api_key` | Shared bearer token; its identity's default priority is 1; compared with `hmac.compare_digest`, never forwarded upstream |
+| `priorities` | The exposed levels, a subset of `1..5` (default all five); `/p<N>/` routes and per-level queues exist for these levels only |
 | `api_keys` | Named bearer tokens `{name, key, priority?, origins?}` for per-origin attribution; see "Named keys" |
 | `aliases` | Stable name → `<backend>/<model>` (see above) |
 | `default_backend` | Where a bare model id goes (only reachable when no alias claims it) |
@@ -92,13 +94,14 @@ excludes `config.yml` so it can never bake into the image.
 Every request resolves to one level from 1 (highest) to `MAX_PRIORITY` = 5,
 first match:
 
-1. **`X-Priority` header** — `1`..`5`, or the legacy lane names `chat` (→ 1)
-   and `background` (→ 5). Malformed (`foo`, `0`, `9`) is a **400**, but only
-   after auth succeeded (a wrong token still answers 401 first).
-2. **The `/bg/…` paths** — the background lane, level 5 (and the legacy
-   `X-Priority: background` on a completion path selects the lane too).
+1. **`X-Priority` header** — `1`..`5`. Malformed (`foo`, `0`, `9`) is a
+   **400**, but only after auth succeeded (a wrong token still answers 401
+   first).
+2. **The `/p<N>/…` path prefix** — the same endpoint paths under a level
+   prefix select that level. Only the exposed levels are routed, so an
+   unexposed prefix 404s.
 3. **The key's default** — a named key's configured `priority`, else the
-   implicit `chat` identity's 1 / `bg` identity's 5.
+   implicit shared identity's default.
 
 Per backend there is an in-flight `limit` (shared across levels) and one
 queue per exposed level. Admission is **strictly by level**: a queued p=1
@@ -107,13 +110,13 @@ resumed queue sits directly below the top level — a resumed segment
 continues an answer the client has already seen part of, so it is not a new
 submission (order: p1, resumed, p2 … p5). While every slot runs worse
 work and a not-held better-priority job waits, the scheduler preempts
-**every** running strictly-worse job on a cancel-capable backend (the old
-"cancel all background for a chat", generalized).
+**every** running strictly-worse job on a cancel-capable backend.
 
-The **lane** (`chat`/`bg`) survives as the preempt/resume registration axis:
-lane `bg` is what makes the router send `strata_resume: true` upstream. It is
-selected by the `/bg/` prefix or the literal `X-Priority: background` —
-`X-Priority: 5` sets the level but keeps the request on the chat lane.
+**Preemptibility is what makes resume registration happen**: any job below
+the best exposed level sends `strata_resume: true` upstream on a `resume`
+backend, so preempted work is always spliced back, not dropped — whatever
+spelling (header, path, key default) carried its level. The old two-lane
+path spelling maps to levels 1 and 5 and is deprecated.
 
 While a job waits for a slot, a streaming client receives an SSE comment
 (`: keep-alive`) every `heartbeat_seconds`.
@@ -161,24 +164,22 @@ fill any free slot beside a better one.
 `api_keys` is a list of `{name, key, priority?, origins?}` entries (defaults:
 `priority: 3` — which must be one of the exposed levels — and an empty
 free-text `origins`). Each named token authenticates on **any** path (they
-are identities, not lane guards) and its `name` then carries per-key
+are identities, not path guards) and its `name` then carries per-key
 `in_flight` / `queued` / `accepted` counters in `/stats` and on the landing
 page, so an operator can see which origin is loading the engines. Only names
 are ever displayed — a key value appears nowhere in stats, errors, logs or
 the landing page.
 
-Back-compat: with `api_keys` unset the old rule is kept exactly — the chat
-token is accepted only on non-`/bg` paths and the bg token only on `/bg/…`
-(`X-Priority: background` included); with named keys configured, those two
-shared tokens keep working as plain identities with default priorities 1
-and 5, on any path.
+Without `api_keys`, the shared `chat_api_key` token guards the plain paths
+at its identity's default priority (1).
 
 ## Preemption and resume
 
 The router always requests `stream: true` upstream, even for a non-streaming
-client: a non-streaming request has no cancel path. For the background lane on
-a `resume` backend it also sends `strata_resume: true`, which makes the engine
-(Strata/abyss) register the answer with a cancelable job id.
+client: a non-streaming request has no cancel path. For every preemptible
+job (below the best exposed level) on a `resume` backend it also sends
+`strata_resume: true`, which makes the engine (Strata/abyss) register the
+answer with a cancelable job id.
 
 When a better-priority job needs a full slot on such a backend:
 
@@ -213,9 +214,10 @@ When a better-priority job needs a full slot on such a backend:
 
 ### Client disconnects
 
-- Chat: the upstream connection is closed, which cancels the engine.
-- Background: if a cancelable job id exists, the router `POST`s the cancel
-  endpoint before giving up; without an id there is nothing to cancel.
+- A streaming job: the upstream connection is closed, which cancels the
+  engine.
+- If a cancelable job id exists, the router also `POST`s the cancel endpoint
+  before giving up; without an id there is nothing to cancel.
 
 ## Landing page and stats
 
@@ -226,10 +228,10 @@ jobs.
 
 The page shows:
 
-- the endpoint table (`/v1/models`, both completion endpoints, the `/bg/…`
-  background equivalents or `X-Priority: background`, `/healthz`, `/stats`);
+- the endpoint table (`/v1/models`, both completion endpoints, `/healthz`,
+  `/stats`) and the level-prefixed spelling `/p<N>/…` of the API paths;
 - **Use from an agent**: one fenced, copy-paste-ready directions block — the
-  two lane URLs, the bearer-token convention, every configured alias
+  URL, the bearer-token convention, every configured alias
   (`name -> backend/model`, or the `<backend>/<model>` fallback when there are
   none), a working curl and an openai-SDK line — meant to be pasted straight
   into a coding agent's config or prompt, with a copy button (the `<pre>` is
@@ -241,35 +243,33 @@ The page shows:
 - the configured aliases (`alias → backend/model`) and the note that a bare
   model name outside them is a 404;
 - per backend: `base_url`, `limit`, capabilities (cancel / resume / preempt /
-  pause-bg / completions), in-flight vs limit, the resumed queue depth, and
+  pause-lower / completions), in-flight vs limit, the resumed queue depth, and
   an in-flight / queued row per exposed priority; the pause column shows the
   setting and reads **paused** while running work holds worse-priority
   submissions;
-- per named key (and the implicit `chat`/`bg` identities): in-flight, queued
-  and accepted requests — names only, never key values — plus the last-seen
-  `User-Agent` / `X-Client-Id` labels of that key's traffic;
+- per named key: in-flight, queued and accepted requests — names only, never
+  key values — plus the last-seen `User-Agent` / `X-Client-Id` labels of that
+  key's traffic;
 - **Traffic by client**: the same three counts grouped by the (truncated)
   `User-Agent` header, so per-tool visibility works while callers still
   share one token (`(none)` when the client sent none). These tags are
   display-only labels — attacker-controlled text, sanitized and escaped —
   never consulted for auth or priority; the key remains the only identity.
-- live counters — accepted per lane, finished ok / failed upstream / abandoned
+- live counters — accepted requests, finished ok / failed upstream / abandoned
   client, preemptions triggered, resumptions started — plus uptime (the
   per-level `accepted_p<n>` counters are `/stats`-only, not on the page);
-- copy-paste curl examples for a chat and a background request.
+- a copy-paste curl example.
 
 Everything is rendered server-side, so the page works with JavaScript
 disabled; a small inline script then refreshes the numbers from `/stats`
 every ~5 s. `/stats` answers
-`{version, uptime_seconds, requests: {accepted_chat, accepted_bg,
-accepted_p1..accepted_p5, finished_ok, failed_upstream, abandoned_client,
-preemptions, resumptions}, by_priority: {"<level>": {in_flight, queued}},
-by_key: {name: {in_flight, queued, accepted, user_agent, client_id}},
-by_user_agent: {"<user-agent>": {in_flight, queued, accepted}},
-backends: [{name, base_url,
-limit, cancel, resume, preempt, pause_bg_during_chat, completions,
-running: [{model, lane, priority, key, preempted, resuming, started}],
-queues: {resume}, by_priority: {…}, by_key: {…}, bg_paused}], aliases: {…}}`.
+`{version, uptime_seconds, requests: {accepted_p1..accepted_p5, finished_ok,
+failed_upstream, abandoned_client, preemptions, resumptions, …}, by_priority:
+{"<level>": {in_flight, queued}}, by_key: {name: {in_flight, queued,
+accepted, user_agent, client_id}}, by_user_agent: {"<user-agent>": {in_flight,
+queued, accepted}}, backends: [{name, base_url, limit, cancel, resume,
+preempt, completions, running: [{model, priority, key, preempted, resuming,
+started}], queues: {resume}, by_priority: {…}, by_key: {…}}], aliases: {…}}`.
 `version` comes from `concierge.__version__`.
 
 **Auth:** `/` and `/stats` sit behind the same bearer middleware as `/v1/*` —
@@ -329,15 +329,17 @@ python -m pytest
 
 `tests/` runs the router against an in-process fake OpenAI-style upstream:
 discovery merge/caching/stale, alias resolution + listing + unknown-alias 404,
-prefix routing, auth rejection (shared lane tokens and named keys), priority
-resolution (header/path/key default, snapping to exposed levels, malformed
-header 400 after auth), strict level admission and the pause gate (a new
+prefix routing, auth rejection (shared token and named keys), priority
+resolution (header/path/key default, header precedence over the path prefix,
+unknown level prefix 404, snapping to exposed levels, malformed header 400
+after auth), strict level admission and the pause gate (a new
 worse-priority submission waits while a better job runs on a multi-slot
 backend, `false` restores free sharing, a resumed segment is never held, the
 queued job starts on the release rather than on a timer, and a `limit: 1`
 backend neither deadlocks nor lets a better job wait on worse work),
 preemption of every running worse level for a waiting better one
-(cancel/resume seam on the same job object), non-streaming clients, the
+(cancel/resume seam on the same job object, resume registration keyed to
+preemptibility), non-streaming clients, the
 `/v1/completions` 404 and its passthrough when `completions: true`, the
 landing page and `/stats` (content, shape, per-priority and per-key stats,
 counter movement, queue-depth snapshots, auth, no key-value leakage).

@@ -422,8 +422,9 @@ def test_landing_page_lists_endpoints_aliases_and_backends(rig):
             assert response.content_type == "text/html"
             page = await response.text()
             for path in ("/v1/models", "/v1/chat/completions", "/v1/completions",
-                         "/bg/v1/chat/completions", "/healthz", "/stats"):
+                         "/p1/v1/chat/completions", "/healthz", "/stats"):
                 assert path in page
+            assert "p5" in page  # the level paths render in the priority note
             assert "architect" in page and "grunt" in page
             assert "abyss" in page
         finally:
@@ -450,13 +451,12 @@ def test_landing_page_carries_a_paste_ready_agent_directions_block(rig):
             assert "<h2>Use from an agent</h2>" in page
             # An agent should hit it first: after the endpoint table, before
             # the alias table.
-            assert (page.index("/bg/v1/chat/completions</code>")
+            assert (page.index("/v1/chat/completions</code>")
                     < page.index("<h2>Use from an agent</h2>")
                     < page.index("<h2>Model aliases</h2>"))
             origin = str(r.client.make_url("/").origin())
             block = directions_block(page)
-            for line in (f"{origin}/v1", f"{origin}/bg/v1", "$LLM_TOKEN",
-                         "X-Priority: background"):
+            for line in (f"{origin}/v1", "$LLM_TOKEN", "X-Priority", "p<level>"):
                 assert line in block, line
             # Every configured alias, as an aligned `name -> target` line.
             width = max(len(name) for name in ALIAS_CONFIG["aliases"])
@@ -569,7 +569,7 @@ def test_directions_block_urls_follow_the_request_origin(rig):
                 **r.headers(), "Host": "llm.24-7.fi", "X-Forwarded-Proto": "https"})
             block = directions_block(await response.text())
             assert "https://llm.24-7.fi/v1" in block
-            assert "https://llm.24-7.fi/bg/v1" in block
+            assert "https://llm.24-7.fi/p<level>/v1" in block
             assert origin not in block
         finally:
             await r.close()
