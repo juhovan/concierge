@@ -461,3 +461,166 @@ def test_ua_bucket_map_is_bounded(rig):
 
     run(scenario())
 
+
+
+# ------------------------------------------------------- /p<N> path priorities
+
+
+def test_path_prefix_selects_the_level(rig):
+    """The /p<N>/… path spelling admits at level N: observed on the running
+    job while the fake holds it at the first token."""
+    async def scenario():
+        r = rig()
+        await r.start()
+        try:
+            for level in r.config.priorities:
+                r.fake.produced.clear()
+                r.fake.gate.clear()
+                r.fake.requests.clear()
+                task = asyncio.create_task(
+                    r.client.post(f"/p{level}/v1/chat/completions",
+                                  json=chat_body(stream=True, x_test_mode="stall"),
+                                  headers=auth(CHAT_KEY), timeout=15))
+                # The fake stalls at the first token; the running list is
+                # read once the job holds the slot (a fresh produced.set).
+                await asyncio.wait_for(r.fake.produced.wait(), 5)
+                running = r.router.app["schedulers"]["abyss"].snapshot()["running"]
+                assert [job["priority"] for job in running] == [level]
+                r.fake.gate.set()
+                assert (await asyncio.wait_for(task, 15)).status == 200
+                r.fake.produced.clear()
+        finally:
+            await r.close()
+
+    run(scenario())
+
+
+def test_header_beats_the_path_prefix(rig):
+    """`X-Priority` outranks the path level: /p5 with header 2 runs at 2."""
+    async def scenario():
+        r = rig()
+        await r.start()
+        try:
+            task = asyncio.create_task(
+                r.client.post("/p5/v1/chat/completions",
+                              json=chat_body(stream=True, x_test_mode="stall"),
+                              headers=auth(CHAT_KEY, **{"X-Priority": "2"}), timeout=15))
+            await asyncio.wait_for(r.fake.produced.wait(), 5)
+            running = r.router.app["schedulers"]["abyss"].snapshot()["running"]
+            assert [job["priority"] for job in running] == [2]
+            r.fake.gate.set()
+            assert (await asyncio.wait_for(task, 15)).status == 200
+        finally:
+            await r.close()
+
+    run(scenario())
+
+
+def test_unexposed_path_level_is_404_after_auth(rig):
+    """Levels outside the exposed set get no routes: authenticated callers
+    read a 404, unauthenticated ones the usual 401 — never a silent
+    fallback to another level."""
+    async def scenario():
+        r = rig()
+        await r.start(config_overrides={"priorities": (1, 5)})
+        try:
+            response = await r.client.post("/p3/v1/chat/completions",
+                                           json=chat_body())
+            assert response.status == 401  # auth precedes the 404
+            for method, path in (("GET", "/p3/v1/models"),
+                                 ("POST", "/p3/v1/chat/completions"),
+                                 ("POST", "/p3/v1/completions")):
+                response = await r.client.request(method, path,
+                                                 json=chat_body() if method == "POST" else None,
+                                                 headers=auth(CHAT_KEY), timeout=15)
+                assert response.status == 404, (method, path)
+            # Exposed levels still answer.
+            response = await r.client.get("/p5/v1/models", headers=auth(CHAT_KEY))
+            assert response.status == 200
+        finally:
+            await r.close()
+
+    run(scenario())
+
+
+def test_legacy_bg_path_maps_to_level_5_and_keeps_counting(rig):
+    """The deprecated /bg path is exactly /p5: same level, same splicing, but
+    its counters still move accepted_bg (the frozen /stats keys)."""
+    async def scenario():
+        r = rig()
+        await r.start()
+        try:
+            response = await r.client.post("/bg/v1/chat/completions",
+                                           json=chat_body(), headers=auth(BG_KEY))
+            assert response.status == 200
+            assert r.fake.requests[-1]["body"].get("strata_resume") is True
+            stats = await (await r.client.get("/stats", headers=auth(CHAT_KEY))).json()
+            assert stats["requests"]["accepted_bg"] == 1
+            assert stats["requests"]["accepted_p5"] == 1
+            assert stats["requests"]["accepted_chat"] == 0
+        finally:
+            await r.close()
+
+    run(scenario())
+
+
+def test_p5_path_registers_for_resume_and_splices_like_bg(rig):
+    """The same preempt/resume dance as the legacy background job, but over
+    the /p5 path spelling with the shared chat key: preemptible work below
+    the best exposed level registers upstream (strata_resume) and resumes —
+    the lane no longer decides, preemptibility does."""
+    async def scenario():
+        r = rig()
+        await r.start()
+        try:
+            bg_headers = {**auth(CHAT_KEY), "X-Claude-Code-Session-Id": "sess-1"}
+
+            async def background():
+                response = await r.client.post(
+                    "/p5/v1/chat/completions",
+                    json=chat_body(stream=True, x_test_mode="stall"),
+                    headers=bg_headers, timeout=15)
+                assert response.status == 200
+                return await response.text()
+
+            bg_task = asyncio.create_task(background())
+            await asyncio.wait_for(r.fake.produced.wait(), 5)
+
+            chat = await r.client.post("/v1/chat/completions",
+                                       json=chat_body(stream=True, x_test_mode="quick"),
+                                       headers=auth(CHAT_KEY), timeout=15)
+            chat_text = await chat.text()
+            bg_text = await asyncio.wait_for(bg_task, 15)
+
+            # The chat ran and finished while the p=5 job was parked.
+            assert "data: [DONE]" in chat_text
+
+            # One continuous response: A (first segment) then B and C (resumed
+            # segment), one id, one DONE.
+            assert bg_text.count("data: [DONE]") == 1
+            events = r.sse_events(bg_text)
+            assert [e["choices"][0]["delta"].get("content") for e in events] == [None, "A", "B", "C", None]
+            assert len({e["id"] for e in events}) == 1
+
+            # The first job was cancelled by id.
+            assert r.fake.cancelled == ["job-1"]
+
+            # Resume registration keyed on preemptibility: the first p=5
+            # request carries strata_resume; the p=1 chat never does.
+            items = r.fake.requests
+            first_bg = next(i for i in items if i["body"].get("x_test_mode") == "stall"
+                            and len(i["body"]["messages"]) == 1)
+            chat_request = next(i for i in items if i["body"].get("x_test_mode") == "quick")
+            resumed_item = next(i for i in items if len(i["body"]["messages"]) == 2)
+            assert first_bg["body"]["strata_resume"] is True
+            assert "strata_resume" not in chat_request["body"]
+            assert resumed_item["body"]["strata_resume"] is True
+            assert resumed_item["body"]["messages"] == MESSAGES + [{"role": "assistant", "content": "A"}]
+
+            stats = await (await r.client.get("/stats", headers=auth(CHAT_KEY))).json()
+            assert stats["requests"]["preemptions"] == 1
+            assert stats["requests"]["resumptions"] == 1
+        finally:
+            await r.close()
+
+    run(scenario())

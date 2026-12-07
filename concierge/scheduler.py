@@ -23,8 +23,8 @@ from .sse import Accumulator
 class Job:
     """One client request. Jobs below the top priority may be preempted and
     resumed in place; `priority` (1 = highest) is resolved per request in the
-    auth middleware (header > `/bg` path > key default), `key_name` attributes
-    it to the named API key that authenticated it."""
+    auth middleware (header > `/p<N>` path level > key default), `key_name`
+    attributes it to the named API key that authenticated it."""
 
     def __init__(self, lane: str, backend: Backend, body: dict, model: str, upstream_model: str,
                  session_header: str | None, priority: int = 3,
@@ -61,11 +61,10 @@ class Job:
 
     @property
     def preemptable(self) -> bool:
-        # "bg-only" generalized: never the top exposed level (the scheduler's
-        # floor, set at submit), and the engine must be able to cancel a
-        # segment in flight.
+        # Never the top exposed level (the scheduler's floor, set at submit),
+        # and the engine must be able to cancel a segment in flight.
         return (
-            self.priority > self._priority_floor()
+            self.priority > self.priority_floor
             and self.backend.preempt
             and self.backend.can_cancel
             and self.started
@@ -73,7 +72,11 @@ class Job:
             and not self.segment_finished
         )
 
-    def _priority_floor(self) -> int:
+    @property
+    def priority_floor(self) -> int:
+        """The best exposed level of the scheduler this job was submitted to
+        (1 before submit). A job below it is preemptible — the axis resume
+        registration keys on (see app._run_segment)."""
         return self.scheduler.floor if self.scheduler is not None else 1
 
 

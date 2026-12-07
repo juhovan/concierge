@@ -28,17 +28,18 @@ ENDPOINTS = [
 # (label, counter key — identical in app["counters"] and /stats "requests")
 # `finished_ok` / `failed_upstream` / `abandoned_client` count per CLIENT
 # REQUEST, not per upstream segment: a preempted-then-resumed job is two
-# upstream calls but exactly one finish.
+# upstream calls but exactly one finish. The legacy per-lane accepted
+# counters (`LEGACY_ACCEPT_KEYS`) keep counting and ride `/stats` unchanged;
+# the page shows only their sum.
 COUNTERS = [
-    ("Accepted chat requests", "accepted_chat"),
-    ("Accepted background requests", "accepted_bg"),
     ("Completions finished ok", "finished_ok"),
     ("Completions failed upstream", "failed_upstream"),
     ("Abandoned by client", "abandoned_client"),
     ("Preemptions triggered", "preemptions"),
     ("Resumptions started", "resumptions"),
 ]
-COUNTER_KEYS: tuple[str, ...] = tuple(key for _, key in COUNTERS)
+LEGACY_ACCEPT_KEYS: tuple[str, ...] = ("accepted_chat", "accepted_bg")
+COUNTER_KEYS: tuple[str, ...] = LEGACY_ACCEPT_KEYS + tuple(key for _, key in COUNTERS)
 
 _STYLE = """
 :root{color-scheme:light dark;--bg:#fbfbfa;--fg:#1b1b1b;--mut:#6a6a6a;--line:#d9d9d4;
@@ -97,6 +98,7 @@ _SCRIPT = """
         if (!s) return;
         put("uptime", up(s.uptime_seconds));
         for (var k in s.requests) put("c-" + k.replace(/_/g, "-"), s.requests[k]);
+        put("c-accepted", (s.requests.accepted_chat || 0) + (s.requests.accepted_bg || 0));
         s.backends.forEach(function (b, i) {
           put("b" + i + "-running", b.running.length + " / " + b.limit);
           put("b" + i + "-resume", b.queues.resume);
@@ -190,18 +192,21 @@ def _cap(flag: bool) -> str:
     return "yes" if flag else "no"
 
 
-def _endpoints() -> str:
+def _endpoints(config: Config) -> str:
     rows = "".join(
         f"<tr><td>{method}</td><td><code>{_e(path)}</code></td><td>{_e(what)}</td></tr>"
         for method, path, what in ENDPOINTS)
+    level_paths = ", ".join(f"<code>/p{_e(level)}/…</code>" for level in config.priorities)
     return ("<table><tr><th></th><th>Path</th><th>What</th></tr>" + rows + "</table>"
-            '<p class="mut">Priority: a level <code>1</code>–<code>5</code> (1 = highest), '
-            "from <code>X-Priority</code>, the default of the API key used, or the "
-            "background lane: the same paths under <code>/bg/…</code> (level 5) — "
-            "<code>/bg/v1/models</code>, <code>/bg/v1/chat/completions</code>, "
-            "<code>/bg/v1/completions</code> — or <code>X-Priority: background</code> on "
-            "the normal paths. Every endpoint except <code>/healthz</code> needs "
-            "<code>Authorization: Bearer …</code>.</p>")
+            '<p class="mut">Priority: a level <code>'
+            f'{_e(config.priorities[0])}</code>–<code>{_e(config.priorities[-1])}</code>'
+            " (lowest number = highest), from the <code>X-Priority</code> header, "
+            "the path prefix (" + level_paths + ") on the API paths "
+            "(<code>/v1/models</code> and both completions endpoints), or the "
+            "default of the API key used. The API paths, <code>/</code> and "
+            "<code>/stats</code> all need <code>Authorization: Bearer …</code>; "
+            "<code>/healthz</code> stays open.</p>")
+
 
 def _directions(config: Config, origin: str) -> str:
     """One fenced, paste-ready directions block for a coding agent's config.
@@ -215,11 +220,12 @@ def _directions(config: Config, origin: str) -> str:
     line to a block that agents read and copy line by line.
     """
     levels = ", ".join(str(level) for level in config.priorities)
+    worst = config.priorities[-1]
     lines = [
         "# concierge - one OpenAI-compatible endpoint for the local engines.",
         f"#   priority: 1 (highest) .. 5 (lowest); exposed levels: {levels}",
-        f"#   set it with the X-Priority header, or the background lane:",
-        f"#   background lane:  {origin}/bg/v1   (level 5; also header X-Priority: background)",
+        "#   set it with the X-Priority header, the path prefix",
+        f"#   ({origin}/p<level>/v1/... routes at that level), or the key default.",
         "# Authenticate: Authorization: Bearer <your token>  (never the router's own key)",
         "#",
     ]
@@ -266,6 +272,8 @@ def _directions(config: Config, origin: str) -> str:
         '#     -H "Authorization: Bearer $LLM_TOKEN" -H "Content-Type: application/json" \\',
         "#     -H \"X-Priority: 1\" \\",
         f"#     -d {_json_arg(payload)}",
+        "#   (or post the same body to /p<level>/v1/chat/completions for a",
+        f"#    fixed level: the SDK base_url {origin}/p{worst}/v1 always admits at level {worst})",
         "#",
         "# Python (openai SDK):",
         f'#   client = OpenAI(base_url="{origin}/v1", api_key=os.environ["LLM_TOKEN"])',
@@ -319,7 +327,7 @@ def _backends(config: Config, schedulers: dict[str, BackendScheduler]) -> str:
             + "".join(rows) + "</table>"
             '<p class="mut">Resumed queue: jobs preempted mid-answer, waiting for their '
             "slot back (their per-level live count keeps the priority they came with). "
-            "<i>Pause lower</i> is the <code>pause_bg_during_chat</code> setting; it reads "
+            "<i>Pause lower</i> is the per-backend hold-back setting; it reads "
             "<b>paused</b> while a running job holds back <i>new</i> submissions at strictly "
             "lower priorities (already-running jobs and resumed segments keep going).</p>")
 
@@ -354,8 +362,8 @@ def _priorities(config: Config, schedulers: dict[str, BackendScheduler]) -> str:
     rows = "".join(body) + f'<tr><td><b>all</b></td>{total_cells}</tr>'
     return ("<table><tr><th></th>" + head + "</tr>" + rows + "</table>"
             '<p class="mut">in-flight / queued per priority level, 1 = highest. A '
-            "request's level comes from <code>X-Priority</code>, the <code>/bg/…</code> "
-            "lane (5), or the API key's default.</p>")
+            "request's level comes from <code>X-Priority</code>, the "
+            "<code>/p&lt;level&gt;/…</code> path prefix, or the API key's default.</p>")
 
 
 def _keys(by_key: dict[str, dict]) -> str:
@@ -404,9 +412,13 @@ def _traffic(by_ua: dict[str, dict]) -> str:
 
 
 def _requests(counters: dict[str, int], uptime_seconds: float) -> str:
-    items = "".join(
-        f'<li>{_e(label)}: <b id="c-{key.replace("_", "-")}">{counters.get(key, 0)}</b></li>'
-        for label, key in COUNTERS)
+    # The page shows one accepted total; the per-lane legacy counters behind
+    # it keep counting and ride /stats unchanged.
+    accepted = sum(counters.get(key, 0) for key in LEGACY_ACCEPT_KEYS)
+    items = (f'<li>Accepted requests: <b id="c-accepted">{accepted}</b></li>'
+             + "".join(
+                 f'<li>{_e(label)}: <b id="c-{key.replace("_", "-")}">{counters.get(key, 0)}</b></li>'
+                 for label, key in COUNTERS))
     return (f'<p>Uptime: <b id="uptime">{_uptime(uptime_seconds)}</b></p>'
             f"<ul>{items}</ul>")
 
@@ -422,18 +434,12 @@ def _curl(config: Config) -> str:
             '  -H "Content-Type: application/json" \\\n'
             '  <span class="origin"></span>/v1/chat/completions \\\n'
             f"  -d {_e(payload)}")
-    bg = ('curl -sN \\\n'
-          '  -H "Authorization: Bearer $CONCIERGE_BG_KEY" \\\n'
-          '  -H "Content-Type: application/json" \\\n'
-          '  <span class="origin"></span>/bg/v1/chat/completions \\\n'
-          f"  -d {_e(payload)}")
     return ("<pre><code>" + chat + "</code></pre>"
-            '<p class="mut">Background job (priority 5; yields the slot to better-priority '
-            "work, resumes after):</p>"
-            "<pre><code>" + bg + "</code></pre>"
             '<p class="mut">Paths are relative to this site — the script above fills in '
-            "the full origin; replace <code>$CONCIERGE_API_KEY</code> / "
-            "<code>$CONCIERGE_BG_KEY</code> with the lane keys.</p>")
+            "the full origin; replace <code>$CONCIERGE_API_KEY</code> with your token. "
+            "Address a fixed priority level by prefixing the path with "
+            "<code>/p&lt;level&gt;</code>, e.g. "
+            f"<code>/p{config.priorities[0]}/v1/chat/completions</code>.</p>")
 
 
 def render_index(config: Config, schedulers: dict[str, BackendScheduler],
@@ -455,7 +461,7 @@ model aliases, and priority admission (1 = highest .. 5 = lowest) — lower-prio
 work is preempted and resumed, spliced into one continuous stream, on engines that
 can cancel.</p>
 <h2>Endpoints</h2>
-{_endpoints()}
+{_endpoints(config)}
 <h2>Use from an agent</h2>
 {_directions(config, origin)}
 <h2>Model aliases</h2>
