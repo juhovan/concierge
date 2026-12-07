@@ -42,6 +42,14 @@ models_cache_seconds: 60
 # the model part is NOT checked against the engine — a stale target still
 # routes and the engine answers for the absent model.
 #
+# An alias may instead be a mapping, optionally carrying the context window
+# (in tokens) advertised for it in /v1/models:
+#
+#   qwen: {target: strata/Qwen3.8-Flash-Next, context: 270336}
+#
+# Backends that report `max_model_len` themselves (vLLM does) need no hint:
+# the value passes through from the engine to clients.
+#
 # With `aliases` present, a bare unknown model name is a 404 (the bare
 # namespace belongs to the aliases); `<backend>/<model>` ids and ids with
 # embedded slashes (Qwen/Qwen3-32B) keep routing as before.

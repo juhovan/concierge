@@ -51,7 +51,9 @@ class FakeUpstream:
     async def _models(self, request: web.Request) -> web.Response:
         self.models_hits += 1
         return web.json_response({"object": "list", "data": [
-            {"id": "fake-model", "created": 1, "object": "model"},
+            {"id": "fake-model", "created": 1, "object": "model",
+             "max_model_len": 270336},
+            # No max_model_len here: the pass-through is optional.
             {"id": "other-model", "created": 2, "object": "model"},
         ]})
 

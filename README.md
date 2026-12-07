@@ -37,6 +37,14 @@ aliases:
   grunt: abyss/claude-haiku
 ```
 
+An alias may also be a mapping with an optional `context` — the context
+window (in tokens) advertised for that alias in `/v1/models`:
+
+```yaml
+aliases:
+  qwen: {target: strata/Qwen3.8-Flash-Next, context: 270336}
+```
+
 - An alias target is `<backend>/<model>`. The backend part is validated at
   config load (it can never route); the model part is **not** checked against
   the engine's `/v1/models`.
@@ -60,9 +68,13 @@ aliases:
 
 Merged raw ids **plus** the aliases. Raw backend models appear prefixed
 (`abyss/deepseek-v4.1-flash`, `owned_by: <backend>`); each configured alias
-appears as its own entry with `owned_by: concierge`. Clients picking a model
-from the listing therefore see both the stable names and the raw escape
-hatch; repointing an alias never removes an id clients might have cached.
+appears as its own entry with `owned_by: concierge`. When the engine reports
+`max_model_len` (vLLM does), it passes through to clients so they see the
+real context window instead of falling back to their own default; an alias
+configured with a `context` advertises that value the same way. Clients
+picking a model from the listing therefore see both the stable names and the
+raw escape hatch; repointing an alias never removes an id clients might have
+cached.
 
 ## Configuration
 
@@ -78,7 +90,7 @@ excludes `config.yml` so it can never bake into the image.
 | `chat_api_key` | Shared bearer token; its identity's default priority is 1; compared with `hmac.compare_digest`, never forwarded upstream |
 | `priorities` | The exposed levels, a subset of `1..5` (default all five); `/p<N>/` routes and per-level queues exist for these levels only |
 | `api_keys` | Named bearer tokens `{name, key, priority?, origins?}` for per-origin attribution; see "Named keys" |
-| `aliases` | Stable name → `<backend>/<model>` (see above) |
+| `aliases` | Stable name → `<backend>/<model>`, or `{target, context?}` carrying the advertised context window (see above) |
 | `default_backend` | Where a bare model id goes (only reachable when no alias claims it) |
 | `models_cache_seconds` | `/v1/models` discovery cache (default 60; stale data is served when an engine is down) |
 | `backends[].name` | Model-id prefix and `owned_by` value; unique |
