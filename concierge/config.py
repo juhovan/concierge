@@ -9,7 +9,7 @@ scheduler consume them.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import yaml
@@ -77,6 +77,9 @@ class Config:
     models_cache_seconds: float
     backends: dict[str, Backend]
     aliases: dict[str, str]
+    # Per-alias context window (tokens) advertised in /v1/models; empty when
+    # no alias configures one.
+    alias_context: dict[str, int] = field(default_factory=dict)
     priorities: tuple[int, ...] = DEFAULT_PRIORITIES
     api_keys: tuple[ApiKey, ...] = ()
 
@@ -180,25 +183,46 @@ def _backend(raw: dict, defaults: dict) -> Backend:
     )
 
 
-def _aliases(raw_value: object, backends: dict[str, Backend]) -> dict[str, str]:
+def _aliases(raw_value: object,
+             backends: dict[str, Backend]) -> tuple[dict[str, str], dict[str, int]]:
     """Validate `aliases:` — every target must be `<configured backend>/<model>`.
 
     The backend part is checkable here and a wrong one cannot be routed at
     all, so it fails at load. Whether the *model* exists on the engine is a
     runtime question and deliberately not checked (see `resolve_model`).
+
+    An alias is either the target string or a mapping `{target, context?}`;
+    the optional `context` is the token window advertised for that alias in
+    `/v1/models` (raw backend models carry the engine's own `max_model_len`
+    instead). Returns `(aliases, alias_context)`.
     """
     if raw_value is None:
-        return {}
+        return {}, {}
     if not isinstance(raw_value, dict):
         raise ConfigError("aliases must be a mapping of alias -> <backend>/<model>")
     aliases: dict[str, str] = {}
-    for name, target in raw_value.items():
+    contexts: dict[str, int] = {}
+    for name, value in raw_value.items():
         if not isinstance(name, str) or not name:
             raise ConfigError(f"alias without a name: {name!r}")
         if "/" in name:
             # An exact alias hit wins over raw routing, so a slash alias would
             # shadow a real `<backend>/<model>` id and list it twice.
             raise ConfigError(f"alias {name!r}: an alias name must not contain '/'")
+        context = None
+        if isinstance(value, dict):
+            unknown = set(value) - {"target", "context"}
+            if unknown:
+                raise ConfigError(f"alias {name}: unknown keys {sorted(map(str, unknown))}")
+            target = value.get("target")
+            context = value.get("context")
+            if context is not None and (isinstance(context, bool)
+                                         or not isinstance(context, int)
+                                         or context < 1):
+                raise ConfigError(
+                    f"alias {name}: context must be a positive integer, got {context!r}")
+        else:
+            target = value
         if not isinstance(target, str) or "/" not in target:
             raise ConfigError(f"alias {name}: target must be '<backend>/<model>', got {target!r}")
         prefix, rest = target.split("/", 1)
@@ -207,7 +231,9 @@ def _aliases(raw_value: object, backends: dict[str, Backend]) -> dict[str, str]:
         if not rest:
             raise ConfigError(f"alias {name}: target {target!r} has an empty model")
         aliases[name] = target
-    return aliases
+        if context is not None:
+            contexts[name] = context
+    return aliases, contexts
 
 
 def _priorities(raw_value: object) -> tuple[int, ...]:
@@ -301,7 +327,7 @@ def parse_config(raw: dict) -> Config:
         backends[backend.name] = backend
     if not backends:
         raise ConfigError("at least one backend is required")
-    aliases = _aliases(raw.get("aliases"), backends)
+    aliases, alias_context = _aliases(raw.get("aliases"), backends)
     default_backend = raw.get("default_backend") or next(iter(backends))
     if default_backend not in backends:
         raise ConfigError(f"default_backend {default_backend!r} is not a configured backend")
@@ -317,6 +343,7 @@ def parse_config(raw: dict) -> Config:
         models_cache_seconds=_number(raw, "models_cache_seconds", 60, 0),
         backends=backends,
         aliases=aliases,
+        alias_context=alias_context,
         priorities=priorities,
         api_keys=api_keys,
     )

@@ -281,8 +281,12 @@ class ModelCache:
                     self._last[name] = models
                 merged.extend(models)
             for alias in sorted(config.aliases):
-                merged.append({"id": alias, "object": "model", "created": 0,
-                               "owned_by": "concierge"})
+                entry = {"id": alias, "object": "model", "created": 0,
+                         "owned_by": "concierge"}
+                context = config.alias_context.get(alias)
+                if context is not None:
+                    entry["max_model_len"] = context
+                merged.append(entry)
             self._data = merged
             self._at = asyncio.get_running_loop().time()
             return merged
@@ -301,12 +305,17 @@ class ModelCache:
         models = []
         for item in (payload or {}).get("data") or []:
             if isinstance(item, dict) and item.get("id"):
-                models.append({
+                model = {
                     "id": f"{backend.name}/{item['id']}",
                     "object": "model",
                     "created": item.get("created", 0),
                     "owned_by": backend.name,
-                })
+                }
+                # vLLM reports the real context window as max_model_len; keep
+                # it so clients see the engine's value, not their own default.
+                if "max_model_len" in item:
+                    model["max_model_len"] = item["max_model_len"]
+                models.append(model)
         return models
 
 

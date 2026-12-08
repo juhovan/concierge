@@ -9,7 +9,19 @@ import aiohttp
 
 from conftest import BG_KEY, CHAT_KEY, Rig, run
 
+from concierge.config import parse_config
+
 MESSAGES = [{"role": "user", "content": "hi"}]
+
+
+def raw_yaml(**overrides) -> dict:
+    """Minimal parse_config input with one abyss backend."""
+    values = {
+        "chat_api_key": "chat",
+        "backends": [{"name": "abyss", "base_url": "http://abyss:8082/v1"}],
+    }
+    values.update(overrides)
+    return values
 
 
 def chat_body(**overrides) -> dict:
@@ -89,6 +101,10 @@ def test_models_are_merged_prefixed_and_cached(rig):
             data = (await response.json())["data"]
             assert [m["id"] for m in data] == ["abyss/fake-model", "abyss/other-model"]
             assert all(m["owned_by"] == "abyss" and m["object"] == "model" for m in data)
+            # The engine's real context window survives the rebuild.
+            by_id = {m["id"]: m for m in data}
+            assert by_id["abyss/fake-model"]["max_model_len"] == 270336
+            assert "max_model_len" not in by_id["abyss/other-model"]
 
             response = await r.client.get("/bg/v1/models", headers=r.headers(BG_KEY))
             assert response.status == 200
@@ -273,6 +289,35 @@ def test_models_advertises_aliases_next_to_raw_ids(rig):
             alias_items = [m for m in data if m["owned_by"] == "concierge"]
             assert {m["id"] for m in alias_items} == {"architect", "grunt"}
             assert all(m["object"] == "model" for m in data)
+        finally:
+            await r.close()
+
+    run(scenario())
+
+
+def test_alias_advertises_its_configured_context(rig):
+    async def scenario():
+        r = rig()
+        # Full YAML form through the parser: the mapping carries the context,
+        # the string form stays context-free.
+        parsed = parse_config(raw_yaml(aliases={
+            "architect": {"target": "abyss/fake-model", "context": 270336},
+            "grunt": "abyss/other-model",
+        }))
+        await r.start(config_overrides={"aliases": parsed.aliases,
+                                        "alias_context": parsed.alias_context})
+        try:
+            response = await r.client.get("/v1/models", headers=r.headers())
+            assert response.status == 200
+            by_id = {m["id"]: m for m in (await response.json())["data"]}
+            assert by_id["architect"]["owned_by"] == "concierge"
+            assert by_id["architect"]["max_model_len"] == 270336
+            assert "max_model_len" not in by_id["grunt"]
+            # The mapping form routes exactly like the string form.
+            response = await r.client.post("/v1/chat/completions",
+                                           json=chat_body(model="architect"), headers=r.headers())
+            assert response.status == 200
+            assert r.fake.requests[-1]["body"]["model"] == "fake-model"
         finally:
             await r.close()
 

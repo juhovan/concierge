@@ -58,6 +58,18 @@ def test_aliases_parse_and_resolve():
     assert model == "deepseek-v4.1-flash"
 
 
+def test_alias_mapping_form_carries_an_optional_context():
+    config = parse_config(raw(aliases={"qwen": {"target": "vllm/Qwen3.8-Flash",
+                                                  "context": 270336},
+                                       "grunt": "abyss/deepseek-v4.1-flash"}))
+    assert config.aliases == {"qwen": "vllm/Qwen3.8-Flash",
+                              "grunt": "abyss/deepseek-v4.1-flash"}
+    assert config.alias_context == {"qwen": 270336}
+    assert config.resolve_model("qwen")[1] == "Qwen3.8-Flash"
+    # String form stays context-free (backward compatible).
+    assert parse_config(raw(aliases={"grunt": "abyss/m"})).alias_context == {}
+
+
 def test_resolve_without_aliases_matches_backend_for():
     config = parse_config(raw())
     assert config.resolve_model("vllm/Qwen/Qwen3-32B") == config.backend_for("vllm/Qwen/Qwen3-32B")
@@ -83,6 +95,11 @@ def test_bare_name_is_free_only_while_there_are_no_aliases():
     ({"architect": "vllm/"}, "empty model"),
     ({"": "vllm/model"}, "alias without a name"),
     ({"abyss/fake-model": "abyss/fake-model"}, "must not contain '/'"),
+    ({"architect": {"target": "no-slash-here"}}, "must be '<backend>/<model>'"),
+    ({"architect": {"target": "abyss/m", "context": 0}}, "positive integer"),
+    ({"architect": {"target": "abyss/m", "context": True}}, "positive integer"),
+    ({"architect": {"target": "abyss/m", "context": "270336"}}, "positive integer"),
+    ({"architect": {"target": "abyss/m", "extra": 1}}, "unknown keys"),
 ])
 def test_rejects_bad_aliases(aliases, message):
     with pytest.raises(ConfigError, match=message):
