@@ -903,7 +903,8 @@ async def create_app(config: Config) -> web.Application:
     for scheduler in schedulers.values():
         await scheduler.start()
 
-    app = web.Application(middlewares=[make_auth_middleware(config)])
+    app = web.Application(middlewares=[make_auth_middleware(config)],
+                          client_max_size=config.max_request_body_bytes)
     app["config"] = config
     app["session"] = session
     app["schedulers"] = schedulers

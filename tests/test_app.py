@@ -196,6 +196,26 @@ def test_streaming_response_has_one_id_model_and_done(rig):
     run(scenario())
 
 
+def test_body_above_the_old_1mib_default_is_accepted_under_the_configured_cap(rig):
+    """A ~1.2 MiB transcript would have hit aiohttp's built-in 1 MiB
+    `client_max_size` (413 "Maximum request body size 1048576 exceeded.")
+    before this fix; with `max_request_body_mb` in play it is accepted."""
+    async def scenario():
+        r = rig()
+        await r.start(config_overrides={"max_request_body_mb": 16})
+        try:
+            body = chat_body(messages=[{"role": "user",
+                                        "content": "x" * (1200 * 1024)}])
+            response = await r.client.post("/v1/chat/completions", json=body,
+                                           headers=r.headers())
+            assert response.status == 200
+            assert r.fake.requests[-1]["body"]["messages"][0]["content"] == "x" * (1200 * 1024)
+        finally:
+            await r.close()
+
+    run(scenario())
+
+
 def test_completions_is_404_when_the_backend_does_not_serve_it(rig):
     async def scenario():
         r = rig()
