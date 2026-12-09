@@ -24,6 +24,12 @@ DEFAULT_PRIORITIES: tuple[int, ...] = (1, 2, 3, 4, 5)
 # two-lane model, chat on top and background at the bottom.
 CHAT_IDENTITY_PRIORITY = 1
 BG_IDENTITY_PRIORITY = MAX_PRIORITY
+# Largest accepted request body, MiB. aiohttp's default is 1 MiB, which
+# rejects long multimodal transcripts with 413 "Maximum request body size
+# 1048576 exceeded." before the request reaches a handler; the cap stays
+# modest so a caller cannot stream arbitrarily large bodies into memory
+# behind the router.
+DEFAULT_MAX_REQUEST_BODY_MB = 16
 
 
 class ConfigError(Exception):
@@ -82,6 +88,13 @@ class Config:
     alias_context: dict[str, int] = field(default_factory=dict)
     priorities: tuple[int, ...] = DEFAULT_PRIORITIES
     api_keys: tuple[ApiKey, ...] = ()
+    # Largest accepted request body, in MiB (applied as aiohttp client_max_size).
+    max_request_body_mb: int = DEFAULT_MAX_REQUEST_BODY_MB
+
+    @property
+    def max_request_body_bytes(self) -> int:
+        """The cap in bytes, for `web.Application(client_max_size=...)`."""
+        return self.max_request_body_mb * 1024 * 1024
 
     def backend_for(self, model: str) -> tuple[Backend, str]:
         """`<backend>/<model>` routes to that backend; anything else uses the default.
@@ -127,6 +140,17 @@ def _number(raw: dict, key: str, default: float, minimum: float = 0) -> float:
         value = float(value)
     except (TypeError, ValueError) as exc:
         raise ConfigError(f"{key} must be a number, got {value!r}") from exc
+    if value < minimum:
+        raise ConfigError(f"{key} must be >= {minimum}, got {value}")
+    return value
+
+
+def _positive_int(raw: dict, key: str, default: int, minimum: int = 1) -> int:
+    """An integer knob: bools are not numbers here, and the value must clear
+    `minimum`."""
+    value = raw.get(key, default)
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ConfigError(f"{key} must be an integer, got {value!r}")
     if value < minimum:
         raise ConfigError(f"{key} must be >= {minimum}, got {value}")
     return value
@@ -346,6 +370,8 @@ def parse_config(raw: dict) -> Config:
         alias_context=alias_context,
         priorities=priorities,
         api_keys=api_keys,
+        max_request_body_mb=_positive_int(raw, "max_request_body_mb",
+                                           DEFAULT_MAX_REQUEST_BODY_MB),
     )
 
 

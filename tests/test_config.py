@@ -41,6 +41,16 @@ def test_defaults_and_derivations():
     assert vllm.pause_bg_during_chat is True
 
 
+def test_max_request_body_mb_defaults_and_parses():
+    # The knob exists so long multimodal transcripts do not hit aiohttp's
+    # 1 MiB default; it defaults to 16 MiB and accepts an explicit value.
+    assert parse_config(raw()).max_request_body_mb == 16
+    assert parse_config(raw()).max_request_body_bytes == 16 * 1024 * 1024
+    config = parse_config(raw(max_request_body_mb=32))
+    assert config.max_request_body_mb == 32
+    assert config.max_request_body_bytes == 32 * 1024 * 1024
+
+
 def test_no_aliases_by_default():
     assert parse_config(raw()).aliases == {}
 
@@ -145,6 +155,10 @@ def test_explicit_default_backend():
      "pause_bg_during_chat must be true or false"),
     ({"backends": [{"name": "x", "base_url": "http://x/v1", "pause_bg_during_chat": 3}]},
      "pause_bg_during_chat must be true or false"),
+    ({"max_request_body_mb": 0}, "max_request_body_mb must be >= 1"),
+    ({"max_request_body_mb": "big"}, "max_request_body_mb must be an integer"),
+    ({"max_request_body_mb": 1.5}, "max_request_body_mb must be an integer"),
+    ({"max_request_body_mb": True}, "max_request_body_mb must be an integer"),
     ({"port": 70000}, "port out of range"),
 ])
 

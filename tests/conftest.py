@@ -41,7 +41,9 @@ class FakeUpstream:
         self._next = 0
 
     def app(self) -> web.Application:
-        app = web.Application()
+        # The fake stands in for a real engine: give it the same room the
+        # router now allows, so a big body is not rejected one hop later.
+        app = web.Application(client_max_size=64 * 1024 * 1024)
         app.router.add_get("/v1/models", self._models)
         app.router.add_post("/v1/chat/completions", self._chat)
         app.router.add_post("/v1/completions", self._completions)

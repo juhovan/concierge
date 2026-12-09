@@ -37,6 +37,16 @@ priorities: [1, 2, 3, 4, 5]
 # Where `/v1/models` discovery results are cached, in seconds.
 models_cache_seconds: 60
 
+# Largest accepted request body, in MiB (default 16). aiohttp's built-in
+# default is 1 MiB, which rejects long multimodal transcripts — a chat
+# request with a few image attachments easily passes it — with
+# `413 Maximum request body size 1048576 exceeded.` before the request ever
+# reaches a handler. Bodies larger than this cap are still rejected with 413;
+# keep the value modest: concierge buffers request bodies in memory, so a
+# very large cap lets a caller stream arbitrarily big payloads behind the
+# router.
+#max_request_body_mb: 16
+
 # Stable client-facing names. Repointing an alias changes nothing in clients.
 # Every target is `<backend>/<model>`; the backend part is validated at load,
 # the model part is NOT checked against the engine — a stale target still

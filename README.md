@@ -93,6 +93,7 @@ excludes `config.yml` so it can never bake into the image.
 | `aliases` | Stable name → `<backend>/<model>`, or `{target, context?}` carrying the advertised context window (see above) |
 | `default_backend` | Where a bare model id goes (only reachable when no alias claims it) |
 | `models_cache_seconds` | `/v1/models` discovery cache (default 60; stale data is served when an engine is down) |
+| `max_request_body_mb` | Largest accepted request body in MiB (default 16). aiohttp's built-in 1 MiB default 413-rejects long multimodal transcripts (a chat request with a few image attachments); bodies above the cap are still 413'd — keep it modest, concierge buffers request bodies in memory |
 | `backends[].name` | Model-id prefix and `owned_by` value; unique |
 | `backends[].base_url` | API root including `/v1`; `/models`, `/chat/completions`, `/completions`, `/strata/cancel` are appended |
 | `backends[].api_key` | Sent upstream as `Authorization: Bearer …`; omit for a key-less engine |
