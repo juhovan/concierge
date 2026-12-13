@@ -53,9 +53,9 @@ models_cache_seconds: 60
 # routes and the engine answers for the absent model.
 #
 # An alias may instead be a mapping, optionally carrying the context window
-# (in tokens) advertised for it in /v1/models:
-#
-#   qwen: {target: strata/Qwen3.8-Flash-Next, context: 270336}
+# (in tokens) advertised for it in /v1/models. When omitted, the target's
+# engine-reported max_model_len is advertised automatically (vLLM reports
+# one; engines that do not get none):
 #
 # It may also carry the capability metadata clients read per row in
 # /v1/models — effort ladder, forced reasoning, modalities, pricing and an

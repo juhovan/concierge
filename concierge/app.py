@@ -274,16 +274,29 @@ class ModelCache:
             names = list(config.backends)
             fetched = await asyncio.gather(*(self._fetch(config.backends[name], session) for name in names))
             merged: list[dict] = []
+            # '<backend>/<model>' -> max_model_len, so an alias without an
+            # explicit context can advertise its target's engine-reported
+            # window.
+            backend_context: dict[str, int] = {}
             for name, models in zip(names, fetched):
                 if models is None:
                     models = self._last.get(name, [])
                 else:
                     self._last[name] = models
+                for model in models:
+                    context = model.get("max_model_len")
+                    if context is not None:
+                        backend_context[model["id"]] = context
                 merged.extend(models)
             for alias in sorted(config.aliases):
                 entry = {"id": alias, "object": "model", "created": 0,
                          "owned_by": "concierge"}
                 context = config.alias_context.get(alias)
+                if context is None:
+                    # No explicit context: fall back to the target's engine-
+                    # reported max_model_len when the backend offers one.
+                    target = config.aliases[alias]
+                    context = backend_context.get(target)
                 if context is not None:
                     entry["max_model_len"] = context
                 caps = config.alias_reasoning.get(alias)

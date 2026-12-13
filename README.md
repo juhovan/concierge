@@ -72,7 +72,8 @@ Merged raw ids **plus** the aliases. Raw backend models appear prefixed
 appears as its own entry with `owned_by: concierge`. When the engine reports
 `max_model_len` (vLLM does), it passes through to clients so they see the
 real context window instead of falling back to their own default; an alias
-configured with a `context` advertises that value the same way. Clients
+advertises its configured `context` when set, and otherwise the target's
+engine-reported `max_model_len` automatically. Clients
 picking a model from the listing therefore see both the stable names and the
 raw escape hatch; repointing an alias never removes an id clients might have
 cached.

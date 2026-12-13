@@ -344,6 +344,46 @@ def test_alias_advertises_its_configured_context(rig):
     run(scenario())
 
 
+
+def test_alias_advertises_the_target_engine_context(rig):
+    async def scenario():
+        r = rig()
+        # `architect` targets abyss/fake-model: the engine row for that id
+        # carries max_model_len, so the alias row advertises it without any
+        # explicit context. `grunt` targets other-model, whose row does not:
+        # no max_model_len is emitted for it.
+        await r.start(config_overrides=dict(ALIAS_CONFIG))
+        try:
+            response = await r.client.get("/v1/models", headers=r.headers())
+            assert response.status == 200
+            by_id = {m["id"]: m for m in (await response.json())["data"]}
+            assert by_id["architect"]["max_model_len"] == 270336
+            assert "max_model_len" not in by_id["grunt"]
+        finally:
+            await r.close()
+
+    run(scenario())
+
+
+def test_alias_explicit_context_wins_over_the_target_engine_context(rig):
+    async def scenario():
+        r = rig()
+        parsed = parse_config(raw_yaml(aliases={
+            "architect": {"target": "abyss/fake-model", "context": 4096},
+        }))
+        await r.start(config_overrides={"aliases": parsed.aliases,
+                                        "alias_context": parsed.alias_context})
+        try:
+            response = await r.client.get("/v1/models", headers=r.headers())
+            assert response.status == 200
+            by_id = {m["id"]: m for m in (await response.json())["data"]}
+            assert by_id["architect"]["max_model_len"] == 4096
+        finally:
+            await r.close()
+
+    run(scenario())
+
+
 def test_models_lists_raw_id_and_its_alias_exactly_once(rig):
     async def scenario():
         r = rig()
