@@ -223,8 +223,8 @@ def _alias_caps(name: str, value: dict) -> dict | None:
     None when the alias declares none of it. Keys mirror what OMP reads per
     row: reasoning (flag + ladder), reasoning_required, context window,
     input modalities, pricing, max tokens. Everything is emitted only when
-    set; `reasoning: false` emits nothing (a false flag means "no reasoning"
-    to clients, which an undeclared alias already means).
+    set; an explicit `reasoning: false` emits `reasoning: false` so clients
+    see the negative flag, not an undeclared alias.
     """
     declared = {"reasoning", "levels", "default_level", "accepts_none",
                 "reasoning_required", "input_modalities", "pricing",
@@ -257,10 +257,14 @@ def _alias_caps(name: str, value: dict) -> dict | None:
     if not isinstance(accepts_none, bool):
         raise ConfigError(
             f"alias {name}: accepts_none must be true or false, got {accepts_none!r}")
+    if accepts_none and levels is None:
+        raise ConfigError(f"alias {name}: accepts_none needs levels")
     reasoning_required = value.get("reasoning_required", False)
     if not isinstance(reasoning_required, bool):
         raise ConfigError(
             f"alias {name}: reasoning_required must be true or false, got {reasoning_required!r}")
+    if reasoning_required and levels is None:
+        raise ConfigError(f"alias {name}: reasoning_required needs levels")
     if "reasoning" in value:
         caps["reasoning"] = is_reasoning
     if levels is not None:

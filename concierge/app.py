@@ -305,8 +305,10 @@ class ModelCache:
                     if caps.get("input_modalities"):
                         entry["input_modalities"] = list(caps["input_modalities"])
                     if caps.get("pricing"):
-                        # OpenRouter shape: per-token USD rates.
-                        entry["pricing"] = dict(caps["pricing"])
+                        # OpenRouter per-token USD rates: OMP's cost reader
+                        # reads the `prompt`/`completion` keys.
+                        entry["pricing"] = {"prompt": caps["pricing"].get("input", 0),
+                                             "completion": caps["pricing"].get("output", 0)}
                     if caps.get("max_tokens"):
                         entry["max_tokens"] = caps["max_tokens"]
                 merged.append(entry)

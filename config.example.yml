@@ -70,7 +70,7 @@ models_cache_seconds: 60
 #     # default_level: low        # must be one of `levels`
 #     # reasoning_required: false # reasoning is mandatory, effort is not
 #     # input_modalities: [text, image]
-#     # pricing: {input: 0.000003, output: 0.000015}  # USD per token
+#     # pricing: {input: 0.000003, output: 0.000015}  # USD/token; emitted as prompt/completion
 #     # max_tokens: 4096           # output cap advertised in /v1/models
 #
 # The context window rides along as `context` (emitted as `max_model_len`):

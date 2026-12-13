@@ -422,7 +422,7 @@ def test_alias_advertises_the_extended_capability_keys(rig):
             assert row["default_reasoning_level"] == "high"
             assert row["reasoning_required"] is True
             assert row["input_modalities"] == ["text", "image"]
-            assert row["pricing"] == {"input": 0.000003, "output": 0.000015}
+            assert row["pricing"] == {"prompt": 0.000003, "completion": 0.000015}
             assert row["max_tokens"] == 4096
             # The string alias stays bare, and every extended key is absent.
             for key in ("reasoning", "supported_reasoning_levels",

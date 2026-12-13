@@ -168,6 +168,8 @@ def test_bare_name_is_free_only_while_there_are_no_aliases():
     ({"architect": {"target": "abyss/m", "reasoning": True, "levels": ["low"], "default_level": "high"}}, "not in levels"),
     ({"architect": {"target": "abyss/m", "reasoning": True, "default_level": "low"}}, "default_level needs levels"),
     ({"architect": {"target": "abyss/m", "reasoning": True, "levels": ["minimal"]}}, "unknown reasoning level"),
+    ({"architect": {"target": "abyss/m", "reasoning": True, "accepts_none": True}}, "accepts_none needs levels"),
+    ({"architect": {"target": "abyss/m", "reasoning": True, "reasoning_required": True}}, "reasoning_required needs levels"),
     ({"architect": {"target": "abyss/m", "reasoning_required": "yes"}}, "reasoning_required must be true or false"),
     ({"architect": {"target": "abyss/m", "input_modalities": []}}, "non-empty list"),
     ({"architect": {"target": "abyss/m", "input_modalities": "text"}}, "non-empty list"),
