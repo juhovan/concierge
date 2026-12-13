@@ -344,6 +344,46 @@ def test_alias_advertises_its_configured_context(rig):
     run(scenario())
 
 
+
+def test_alias_advertises_the_target_engine_context(rig):
+    async def scenario():
+        r = rig()
+        # `architect` targets abyss/fake-model: the engine row for that id
+        # carries max_model_len, so the alias row advertises it without any
+        # explicit context. `grunt` targets other-model, whose row does not:
+        # no max_model_len is emitted for it.
+        await r.start(config_overrides=dict(ALIAS_CONFIG))
+        try:
+            response = await r.client.get("/v1/models", headers=r.headers())
+            assert response.status == 200
+            by_id = {m["id"]: m for m in (await response.json())["data"]}
+            assert by_id["architect"]["max_model_len"] == 270336
+            assert "max_model_len" not in by_id["grunt"]
+        finally:
+            await r.close()
+
+    run(scenario())
+
+
+def test_alias_explicit_context_wins_over_the_target_engine_context(rig):
+    async def scenario():
+        r = rig()
+        parsed = parse_config(raw_yaml(aliases={
+            "architect": {"target": "abyss/fake-model", "context": 4096},
+        }))
+        await r.start(config_overrides={"aliases": parsed.aliases,
+                                        "alias_context": parsed.alias_context})
+        try:
+            response = await r.client.get("/v1/models", headers=r.headers())
+            assert response.status == 200
+            by_id = {m["id"]: m for m in (await response.json())["data"]}
+            assert by_id["architect"]["max_model_len"] == 4096
+        finally:
+            await r.close()
+
+    run(scenario())
+
+
 def test_models_lists_raw_id_and_its_alias_exactly_once(rig):
     async def scenario():
         r = rig()
@@ -359,6 +399,114 @@ def test_models_lists_raw_id_and_its_alias_exactly_once(rig):
             assert ids.count("abyss/fake-model") == 1
             assert ids.count("architect") == 1
             assert len(ids) == len(set(ids))
+        finally:
+            await r.close()
+
+    run(scenario())
+
+
+def test_alias_advertises_reasoning_capabilities(rig):
+    async def scenario():
+        r = rig()
+        # Full YAML form through the parser: the mapping carries the
+        # capability keys, the string form stays bare.
+        parsed = parse_config(raw_yaml(aliases={
+            "thinker": {"target": "abyss/fake-model", "reasoning": True,
+                        "levels": ["low", "high", "xhigh"], "accepts_none": True},
+            "grunt": "abyss/other-model",
+        }))
+        await r.start(config_overrides={"aliases": parsed.aliases,
+                                        "alias_reasoning": parsed.alias_reasoning})
+        try:
+            response = await r.client.get("/v1/models", headers=r.headers())
+            assert response.status == 200
+            by_id = {m["id"]: m for m in (await response.json())["data"]}
+            assert by_id["thinker"]["reasoning"] is True
+            assert by_id["thinker"]["supported_reasoning_levels"] == [
+                "none", "low", "high", "xhigh"]
+            assert "supported_reasoning_levels" not in by_id["grunt"]
+            assert "reasoning" not in by_id["grunt"]
+            # Raw backend rows keep passing through bare.
+            assert "reasoning" not in by_id["abyss/fake-model"]
+            # The capability metadata does not affect routing.
+            response = await r.client.post("/v1/chat/completions",
+                                           json=chat_body(model="thinker"), headers=r.headers())
+            assert response.status == 200
+            assert r.fake.requests[-1]["body"]["model"] == "fake-model"
+        finally:
+            await r.close()
+
+    run(scenario())
+
+
+def test_alias_advertises_the_extended_capability_keys(rig):
+    async def scenario():
+        r = rig()
+        parsed = parse_config(raw_yaml(aliases={
+            "thinker": {"target": "abyss/fake-model", "reasoning": True,
+                        "levels": ["low", "high"], "default_level": "high",
+                        "reasoning_required": True,
+                        "input_modalities": ["text", "image"],
+                        "pricing": {"input": 0.000003, "output": 0.000015},
+                        "max_tokens": 4096},
+            "grunt": "abyss/other-model",
+        }))
+        await r.start(config_overrides={"aliases": parsed.aliases,
+                                        "alias_reasoning": parsed.alias_reasoning})
+        try:
+            response = await r.client.get("/v1/models", headers=r.headers())
+            by_id = {m["id"]: m for m in (await response.json())["data"]}
+            row = by_id["thinker"]
+            assert row["reasoning"] is True
+            assert row["supported_reasoning_levels"] == ["low", "high"]
+            assert row["default_reasoning_level"] == "high"
+            assert row["reasoning_required"] is True
+            assert row["input_modalities"] == ["text", "image"]
+            assert row["pricing"] == {"prompt": 0.000003, "completion": 0.000015}
+            assert row["max_tokens"] == 4096
+            # The string alias stays bare, and every extended key is absent.
+            for key in ("reasoning", "supported_reasoning_levels",
+                        "default_reasoning_level", "reasoning_required",
+                        "input_modalities", "pricing", "max_tokens"):
+                assert key not in by_id["grunt"]
+        finally:
+            await r.close()
+
+    run(scenario())
+
+
+def test_alias_reasoning_false_advertises_the_negative_flag(rig):
+    async def scenario():
+        r = rig()
+        parsed = parse_config(raw_yaml(aliases={
+            "dumb": {"target": "abyss/fake-model", "reasoning": False},
+        }))
+        await r.start(config_overrides={"aliases": parsed.aliases,
+                                        "alias_reasoning": parsed.alias_reasoning})
+        try:
+            response = await r.client.get("/v1/models", headers=r.headers())
+            by_id = {m["id"]: m for m in (await response.json())["data"]}
+            assert by_id["dumb"]["reasoning"] is False
+            assert "supported_reasoning_levels" not in by_id["dumb"]
+        finally:
+            await r.close()
+
+    run(scenario())
+
+
+def test_alias_reasoning_only_flag_advertises_no_ladder(rig):
+    async def scenario():
+        r = rig()
+        parsed = parse_config(raw_yaml(aliases={
+            "thinker": {"target": "abyss/fake-model", "reasoning": True},
+        }))
+        await r.start(config_overrides={"aliases": parsed.aliases,
+                                        "alias_reasoning": parsed.alias_reasoning})
+        try:
+            response = await r.client.get("/v1/models", headers=r.headers())
+            by_id = {m["id"]: m for m in (await response.json())["data"]}
+            assert by_id["thinker"]["reasoning"] is True
+            assert "supported_reasoning_levels" not in by_id["thinker"]
         finally:
             await r.close()
 

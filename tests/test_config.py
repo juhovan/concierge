@@ -80,6 +80,56 @@ def test_alias_mapping_form_carries_an_optional_context():
     assert parse_config(raw(aliases={"grunt": "abyss/m"})).alias_context == {}
 
 
+def test_alias_mapping_form_carries_reasoning_capabilities():
+    config = parse_config(raw(aliases={
+        "thinker": {"target": "abyss/m", "reasoning": True,
+                     "levels": ["low", "high"], "accepts_none": True},
+        "grunt": "abyss/m",
+    }))
+    # The flat routing dict is unchanged.
+    assert config.aliases == {"thinker": "abyss/m", "grunt": "abyss/m"}
+    assert config.alias_reasoning == {
+        "thinker": {"reasoning": True, "levels": ["low", "high"],
+                     "accepts_none": True}}
+    # The reasoning-only flag carries no ladder.
+    config = parse_config(raw(aliases={"thinker": {"target": "abyss/m",
+                                                    "reasoning": True}}))
+    assert config.alias_reasoning == {"thinker": {"reasoning": True}}
+    # default_level and context coexist.
+    config = parse_config(raw(aliases={
+        "thinker": {"target": "abyss/m", "context": 128000, "reasoning": True,
+                    "levels": ["low", "high"], "default_level": "high"}}))
+    assert config.alias_context == {"thinker": 128000}
+    assert config.alias_reasoning == {
+        "thinker": {"reasoning": True, "levels": ["low", "high"],
+                     "default_level": "high"}}
+    # The extended keys parse into the capability dict.
+    config = parse_config(raw(aliases={
+        "thinker": {"target": "abyss/m", "reasoning": True,
+                     "levels": ["low", "high"], "accepts_none": True,
+                     "reasoning_required": True,
+                     "input_modalities": ["text", "image"],
+                     "pricing": {"input": 0.000003, "output": 0.000015},
+                     "max_tokens": 4096},
+    }))
+    assert config.alias_reasoning == {
+        "thinker": {"reasoning": True, "levels": ["low", "high"],
+                     "accepts_none": True, "reasoning_required": True,
+                     "input_modalities": ["text", "image"],
+                     "pricing": {"input": 0.000003, "output": 0.000015},
+                     "max_tokens": 4096}}
+    # A bare pricing rate parses; zero is a valid rate.
+    config = parse_config(raw(aliases={"p": {"target": "abyss/m",
+                                              "pricing": {"input": 0}}}))
+    assert config.alias_reasoning["p"]["pricing"] == {"input": 0.0}
+    # Aliases without the capability keys get no entry; a string alias never
+    # does.
+    config = parse_config(raw(aliases={"grunt": {"target": "abyss/m"}}))
+    assert config.alias_reasoning == {}
+    assert parse_config(raw(aliases={"grunt": "abyss/m"})).alias_reasoning == {}
+    assert parse_config(raw()).alias_reasoning == {}
+
+
 def test_resolve_without_aliases_matches_backend_for():
     config = parse_config(raw())
     assert config.resolve_model("vllm/Qwen/Qwen3-32B") == config.backend_for("vllm/Qwen/Qwen3-32B")
@@ -109,6 +159,28 @@ def test_bare_name_is_free_only_while_there_are_no_aliases():
     ({"architect": {"target": "abyss/m", "context": 0}}, "positive integer"),
     ({"architect": {"target": "abyss/m", "context": True}}, "positive integer"),
     ({"architect": {"target": "abyss/m", "context": "270336"}}, "positive integer"),
+    ({"architect": {"target": "abyss/m", "reasoning": "yes"}}, "reasoning must be true or false"),
+    ({"architect": {"target": "abyss/m", "accepts_none": "yes"}}, "accepts_none must be true or false"),
+    ({"architect": {"target": "abyss/m", "levels": ["low"]}}, "levels needs reasoning: true"),
+    ({"architect": {"target": "abyss/m", "reasoning": True, "levels": []}}, "non-empty list"),
+    ({"architect": {"target": "abyss/m", "reasoning": True, "levels": "low"}}, "non-empty list"),
+    ({"architect": {"target": "abyss/m", "reasoning": True, "levels": ["turbo"]}}, "unknown reasoning level"),
+    ({"architect": {"target": "abyss/m", "reasoning": True, "levels": ["low"], "default_level": "high"}}, "not in levels"),
+    ({"architect": {"target": "abyss/m", "reasoning": True, "default_level": "low"}}, "default_level needs levels"),
+    ({"architect": {"target": "abyss/m", "reasoning": True, "levels": ["minimal"]}}, "unknown reasoning level"),
+    ({"architect": {"target": "abyss/m", "reasoning": True, "accepts_none": True}}, "accepts_none needs levels"),
+    ({"architect": {"target": "abyss/m", "reasoning": True, "reasoning_required": True}}, "reasoning_required needs levels"),
+    ({"architect": {"target": "abyss/m", "reasoning_required": "yes"}}, "reasoning_required must be true or false"),
+    ({"architect": {"target": "abyss/m", "input_modalities": []}}, "non-empty list"),
+    ({"architect": {"target": "abyss/m", "input_modalities": "text"}}, "non-empty list"),
+    ({"architect": {"target": "abyss/m", "input_modalities": ["text", "audio"]}}, "unknown input modality"),
+    ({"architect": {"target": "abyss/m", "pricing": 3}}, "pricing must be a mapping"),
+    ({"architect": {"target": "abyss/m", "pricing": {"in": 1}}}, "pricing unknown keys"),
+    ({"architect": {"target": "abyss/m", "pricing": {"input": -1}}}, "non-negative number"),
+    ({"architect": {"target": "abyss/m", "pricing": {"output": True}}}, "non-negative number"),
+    ({"architect": {"target": "abyss/m", "max_tokens": 0}}, "positive integer"),
+    ({"architect": {"target": "abyss/m", "max_tokens": True}}, "positive integer"),
+    ({"architect": {"target": "abyss/m", "max_tokens": "4096"}}, "positive integer"),
     ({"architect": {"target": "abyss/m", "extra": 1}}, "unknown keys"),
 ])
 def test_rejects_bad_aliases(aliases, message):

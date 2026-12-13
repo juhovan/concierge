@@ -48,6 +48,7 @@ aliases:
 - An alias target is `<backend>/<model>`. The backend part is validated at
   config load (it can never route); the model part is **not** checked against
   the engine's `/v1/models`.
+- An alias mapping may also carry the capability metadata clients read per row in `/v1/models`: `reasoning: true` plus `levels` (allowed effort names, `low|medium|high|xhigh|max`), `default_level` (must be one of `levels`), `accepts_none`, `reasoning_required`, `input_modalities` (`text`, `image`), `pricing` (`{input, output}`, USD per token) and `max_tokens`. Each is emitted only when set — `supported_reasoning_levels` (with `"none"` first when `accepts_none`), `default_reasoning_level`, `reasoning_required`, `input_modalities`, `pricing` (mapped to OpenRouter's `prompt`/`completion` per-token keys for cost display), `max_tokens` — so clients can derive the right effort ladder, context window, modalities, cost display and output cap without per-client overrides. `accepts_none` and `reasoning_required` require `levels` (they only matter alongside a ladder).
 - **Resolution order:** an exact alias hit always resolves to its
   backend+model, with the usual preemption rules of that backend. The
   client keeps its own name everywhere (`response.model`, streamed chunks).
@@ -71,7 +72,8 @@ Merged raw ids **plus** the aliases. Raw backend models appear prefixed
 appears as its own entry with `owned_by: concierge`. When the engine reports
 `max_model_len` (vLLM does), it passes through to clients so they see the
 real context window instead of falling back to their own default; an alias
-configured with a `context` advertises that value the same way. Clients
+advertises its configured `context` when set, and otherwise the target's
+engine-reported `max_model_len` automatically. Clients
 picking a model from the listing therefore see both the stable names and the
 raw escape hatch; repointing an alias never removes an id clients might have
 cached.
@@ -90,7 +92,7 @@ excludes `config.yml` so it can never bake into the image.
 | `chat_api_key` | Shared bearer token; its identity's default priority is 1; compared with `hmac.compare_digest`, never forwarded upstream |
 | `priorities` | The exposed levels, a subset of `1..5` (default all five); `/p<N>/` routes and per-level queues exist for these levels only |
 | `api_keys` | Named bearer tokens `{name, key, priority?, origins?}` for per-origin attribution; see "Named keys" |
-| `aliases` | Stable name → `<backend>/<model>`, or `{target, context?}` carrying the advertised context window (see above) |
+| `aliases` | Stable name → `<backend>/<model>`, or a mapping carrying `{target, context?, reasoning?, levels?, default_level?, accepts_none?, reasoning_required?, input_modalities?, pricing?, max_tokens?}` (see above) |
 | `default_backend` | Where a bare model id goes (only reachable when no alias claims it) |
 | `models_cache_seconds` | `/v1/models` discovery cache (default 60; stale data is served when an engine is down) |
 | `max_request_body_mb` | Largest accepted request body in MiB (default 16). aiohttp's built-in 1 MiB default 413-rejects long multimodal transcripts (a chat request with a few image attachments); bodies above the cap are still 413'd — keep it modest, concierge buffers request bodies in memory |

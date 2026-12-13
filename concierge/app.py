@@ -274,18 +274,56 @@ class ModelCache:
             names = list(config.backends)
             fetched = await asyncio.gather(*(self._fetch(config.backends[name], session) for name in names))
             merged: list[dict] = []
+            # '<backend>/<model>' -> max_model_len, so an alias without an
+            # explicit context can advertise its target's engine-reported
+            # window.
+            backend_context: dict[str, int] = {}
             for name, models in zip(names, fetched):
                 if models is None:
                     models = self._last.get(name, [])
                 else:
                     self._last[name] = models
+                for model in models:
+                    context = model.get("max_model_len")
+                    if context is not None:
+                        backend_context[model["id"]] = context
                 merged.extend(models)
             for alias in sorted(config.aliases):
                 entry = {"id": alias, "object": "model", "created": 0,
                          "owned_by": "concierge"}
                 context = config.alias_context.get(alias)
+                if context is None:
+                    # No explicit context: fall back to the target's engine-
+                    # reported max_model_len when the backend offers one.
+                    target = config.aliases[alias]
+                    context = backend_context.get(target)
                 if context is not None:
                     entry["max_model_len"] = context
+                caps = config.alias_reasoning.get(alias)
+                if caps is not None:
+                    # Per-row capability metadata for clients that derive a
+                    # reasoning ladder, context window, modalities, cost or
+                    # output cap from the listing. Emitted only when set.
+                    if "reasoning" in caps:
+                        entry["reasoning"] = caps["reasoning"]
+                    if caps.get("levels"):
+                        levels = list(caps["levels"])
+                        if caps.get("accepts_none"):
+                            levels.insert(0, "none")
+                        entry["supported_reasoning_levels"] = levels
+                    if caps.get("default_level"):
+                        entry["default_reasoning_level"] = caps["default_level"]
+                    if caps.get("reasoning_required"):
+                        entry["reasoning_required"] = True
+                    if caps.get("input_modalities"):
+                        entry["input_modalities"] = list(caps["input_modalities"])
+                    if caps.get("pricing"):
+                        # OpenRouter per-token USD rates: OMP's cost reader
+                        # reads the `prompt`/`completion` keys.
+                        entry["pricing"] = {"prompt": caps["pricing"].get("input", 0),
+                                             "completion": caps["pricing"].get("output", 0)}
+                    if caps.get("max_tokens"):
+                        entry["max_tokens"] = caps["max_tokens"]
                 merged.append(entry)
             self._data = merged
             self._at = asyncio.get_running_loop().time()
