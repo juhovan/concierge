@@ -31,7 +31,12 @@ BG_IDENTITY_PRIORITY = MAX_PRIORITY
 # behind the router.
 DEFAULT_MAX_REQUEST_BODY_MB = 16
 
-REASONING_LEVELS = ("minimal", "low", "medium", "high", "xhigh", "max")
+# The effort names clients (OMP) accept in a reasoning ladder: `minimal` is
+# deliberately absent — OMP's ladder filter drops unknown names, so accepting
+# it here would be a silent no-op downstream. "none" is not a level: it is
+# what `accepts_none` emits in `supported_reasoning_levels`.
+REASONING_LEVELS = ("low", "medium", "high", "xhigh", "max")
+INPUT_MODALITIES = ("text", "image")
 
 
 class ConfigError(Exception):
@@ -213,14 +218,20 @@ def _backend(raw: dict, defaults: dict) -> Backend:
     )
 
 
-def _alias_reasoning(name: str, value: dict) -> dict | None:
-    """The reasoning capabilities of an alias mapping, or None when the
-    alias declares none. `reasoning: true` is the capability flag clients
-    look for; `levels` needs it, and `default_level` must be one of `levels`.
+def _alias_caps(name: str, value: dict) -> dict | None:
+    """The capability metadata an alias mapping advertises in /v1/models, or
+    None when the alias declares none of it. Keys mirror what OMP reads per
+    row: reasoning (flag + ladder), reasoning_required, context window,
+    input modalities, pricing, max tokens. Everything is emitted only when
+    set; `reasoning: false` emits nothing (a false flag means "no reasoning"
+    to clients, which an undeclared alias already means).
     """
-    declared = {"reasoning", "levels", "default_level", "accepts_none"} & set(value)
+    declared = {"reasoning", "levels", "default_level", "accepts_none",
+                "reasoning_required", "input_modalities", "pricing",
+                "max_tokens"} & set(value)
     if not declared:
         return None
+    caps: dict = {}
     is_reasoning = value.get("reasoning", False)
     if not isinstance(is_reasoning, bool):
         raise ConfigError(f"alias {name}: reasoning must be true or false, got {is_reasoning!r}")
@@ -246,14 +257,57 @@ def _alias_reasoning(name: str, value: dict) -> dict | None:
     if not isinstance(accepts_none, bool):
         raise ConfigError(
             f"alias {name}: accepts_none must be true or false, got {accepts_none!r}")
-    caps: dict = {"reasoning": is_reasoning}
+    reasoning_required = value.get("reasoning_required", False)
+    if not isinstance(reasoning_required, bool):
+        raise ConfigError(
+            f"alias {name}: reasoning_required must be true or false, got {reasoning_required!r}")
+    if "reasoning" in value:
+        caps["reasoning"] = is_reasoning
     if levels is not None:
         caps["levels"] = list(levels)
     if default_level is not None:
         caps["default_level"] = default_level
     if accepts_none:
         caps["accepts_none"] = True
-    return caps
+    if reasoning_required:
+        caps["reasoning_required"] = True
+    modalities = value.get("input_modalities")
+    if modalities is not None:
+        if not isinstance(modalities, list) or not modalities:
+            raise ConfigError(
+                f"alias {name}: input_modalities must be a non-empty list, got {modalities!r}")
+        for modality in modalities:
+            if modality not in INPUT_MODALITIES:
+                raise ConfigError(
+                    f"alias {name}: unknown input modality {modality!r}; "
+                    f"allowed: {', '.join(INPUT_MODALITIES)}")
+        caps["input_modalities"] = list(modalities)
+    pricing = value.get("pricing")
+    if pricing is not None:
+        if not isinstance(pricing, dict):
+            raise ConfigError(f"alias {name}: pricing must be a mapping, got {pricing!r}")
+        unknown = set(pricing) - {"input", "output"}
+        if unknown:
+            raise ConfigError(
+                f"alias {name}: pricing unknown keys {sorted(map(str, unknown))}")
+        rates: dict[str, float] = {}
+        for key in ("input", "output"):
+            rate = pricing.get(key)
+            if rate is None:
+                continue
+            if isinstance(rate, bool) or not isinstance(rate, (int, float)) or rate < 0:
+                raise ConfigError(
+                    f"alias {name}: pricing.{key} must be a non-negative number, got {rate!r}")
+            rates[key] = float(rate)
+        if rates:
+            caps["pricing"] = rates
+    max_tokens = value.get("max_tokens")
+    if max_tokens is not None:
+        if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens < 1:
+            raise ConfigError(
+                f"alias {name}: max_tokens must be a positive integer, got {max_tokens!r}")
+        caps["max_tokens"] = max_tokens
+    return caps or None
 
 
 def _aliases(raw_value: object,
@@ -265,13 +319,14 @@ def _aliases(raw_value: object,
     runtime question and deliberately not checked (see `resolve_model`).
 
     An alias is either the target string or a mapping `{target, context?,
-    reasoning?, levels?, default_level?, accepts_none?}`; `context` is the
-    token window advertised for that alias in `/v1/models` (raw backend
-    models carry the engine's own `max_model_len` instead), and the
-    reasoning keys are the per-row capability metadata `/v1/models` emits
-    for clients that derive an effort ladder from it. Returns
-    `(aliases, alias_context, alias_reasoning)`; an alias declared without
-    the reasoning keys gets no entry in the third dict.
+    reasoning?, levels?, default_level?, accepts_none?, reasoning_required?,
+    input_modalities?, pricing?, max_tokens?}`; `context` is the token
+    window advertised for that alias in `/v1/models` (raw backend models
+    carry the engine's own `max_model_len` instead), and the remaining keys
+    are the per-row capability metadata `/v1/models` emits for clients that
+    derive an effort ladder, context window, modalities, cost or output cap
+    from it. Returns `(aliases, alias_context, alias_reasoning)`; an alias
+    declared without any capability key gets no entry in the third dict.
     """
     if raw_value is None:
         return {}, {}, {}
@@ -291,7 +346,9 @@ def _aliases(raw_value: object,
         caps = None
         if isinstance(value, dict):
             unknown = set(value) - {"target", "context", "reasoning", "levels",
-                                    "default_level", "accepts_none"}
+                                    "default_level", "accepts_none",
+                                    "reasoning_required", "input_modalities",
+                                    "pricing", "max_tokens"}
             if unknown:
                 raise ConfigError(f"alias {name}: unknown keys {sorted(map(str, unknown))}")
             target = value.get("target")
@@ -301,7 +358,7 @@ def _aliases(raw_value: object,
                                          or context < 1):
                 raise ConfigError(
                     f"alias {name}: context must be a positive integer, got {context!r}")
-            caps = _alias_reasoning(name, value)
+            caps = _alias_caps(name, value)
         else:
             target = value
         if not isinstance(target, str) or "/" not in target:

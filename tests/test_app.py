@@ -399,6 +399,61 @@ def test_alias_advertises_reasoning_capabilities(rig):
     run(scenario())
 
 
+def test_alias_advertises_the_extended_capability_keys(rig):
+    async def scenario():
+        r = rig()
+        parsed = parse_config(raw_yaml(aliases={
+            "thinker": {"target": "abyss/fake-model", "reasoning": True,
+                        "levels": ["low", "high"], "default_level": "high",
+                        "reasoning_required": True,
+                        "input_modalities": ["text", "image"],
+                        "pricing": {"input": 0.000003, "output": 0.000015},
+                        "max_tokens": 4096},
+            "grunt": "abyss/other-model",
+        }))
+        await r.start(config_overrides={"aliases": parsed.aliases,
+                                        "alias_reasoning": parsed.alias_reasoning})
+        try:
+            response = await r.client.get("/v1/models", headers=r.headers())
+            by_id = {m["id"]: m for m in (await response.json())["data"]}
+            row = by_id["thinker"]
+            assert row["reasoning"] is True
+            assert row["supported_reasoning_levels"] == ["low", "high"]
+            assert row["default_reasoning_level"] == "high"
+            assert row["reasoning_required"] is True
+            assert row["input_modalities"] == ["text", "image"]
+            assert row["pricing"] == {"input": 0.000003, "output": 0.000015}
+            assert row["max_tokens"] == 4096
+            # The string alias stays bare, and every extended key is absent.
+            for key in ("reasoning", "supported_reasoning_levels",
+                        "default_reasoning_level", "reasoning_required",
+                        "input_modalities", "pricing", "max_tokens"):
+                assert key not in by_id["grunt"]
+        finally:
+            await r.close()
+
+    run(scenario())
+
+
+def test_alias_reasoning_false_advertises_the_negative_flag(rig):
+    async def scenario():
+        r = rig()
+        parsed = parse_config(raw_yaml(aliases={
+            "dumb": {"target": "abyss/fake-model", "reasoning": False},
+        }))
+        await r.start(config_overrides={"aliases": parsed.aliases,
+                                        "alias_reasoning": parsed.alias_reasoning})
+        try:
+            response = await r.client.get("/v1/models", headers=r.headers())
+            by_id = {m["id"]: m for m in (await response.json())["data"]}
+            assert by_id["dumb"]["reasoning"] is False
+            assert "supported_reasoning_levels" not in by_id["dumb"]
+        finally:
+            await r.close()
+
+    run(scenario())
+
+
 def test_alias_reasoning_only_flag_advertises_no_ladder(rig):
     async def scenario():
         r = rig()

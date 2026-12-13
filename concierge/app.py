@@ -288,15 +288,27 @@ class ModelCache:
                     entry["max_model_len"] = context
                 caps = config.alias_reasoning.get(alias)
                 if caps is not None:
-                    # Per-row capability metadata for clients deriving an
-                    # effort ladder from the listing. "none" first when the
-                    # alias accepts effort off, OpenRouter-style.
-                    entry["reasoning"] = caps["reasoning"]
+                    # Per-row capability metadata for clients that derive a
+                    # reasoning ladder, context window, modalities, cost or
+                    # output cap from the listing. Emitted only when set.
+                    if "reasoning" in caps:
+                        entry["reasoning"] = caps["reasoning"]
                     if caps.get("levels"):
                         levels = list(caps["levels"])
                         if caps.get("accepts_none"):
                             levels.insert(0, "none")
                         entry["supported_reasoning_levels"] = levels
+                    if caps.get("default_level"):
+                        entry["default_reasoning_level"] = caps["default_level"]
+                    if caps.get("reasoning_required"):
+                        entry["reasoning_required"] = True
+                    if caps.get("input_modalities"):
+                        entry["input_modalities"] = list(caps["input_modalities"])
+                    if caps.get("pricing"):
+                        # OpenRouter shape: per-token USD rates.
+                        entry["pricing"] = dict(caps["pricing"])
+                    if caps.get("max_tokens"):
+                        entry["max_tokens"] = caps["max_tokens"]
                 merged.append(entry)
             self._data = merged
             self._at = asyncio.get_running_loop().time()

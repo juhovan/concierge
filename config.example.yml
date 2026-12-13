@@ -57,16 +57,25 @@ models_cache_seconds: 60
 #
 #   qwen: {target: strata/Qwen3.8-Flash-Next, context: 270336}
 #
-# It may also carry reasoning capabilities, advertised per alias in
-# /v1/models so clients can build the right effort ladder without
-# per-client overrides:
+# It may also carry the capability metadata clients read per row in
+# /v1/models — effort ladder, forced reasoning, modalities, pricing and an
+# output cap — so they can build the right defaults without per-client
+# overrides. Every key is optional and emitted only when set:
 #
 #   thinker:
 #     target: strata/Qwen3.8-Flash-Next
-#     reasoning: true          # capability flag clients look for
-#     levels: [low, high, xhigh]  # allowed effort names
-#     accepts_none: true       # "off"/none is an accepted effort
-#     # default_level: low      # must be one of `levels`
+#     reasoning: true            # capability flag clients look for
+#     levels: [low, high, xhigh]  # allowed effort names (low..max)
+#     accepts_none: true         # "off"/none is an accepted effort
+#     # default_level: low        # must be one of `levels`
+#     # reasoning_required: false # reasoning is mandatory, effort is not
+#     # input_modalities: [text, image]
+#     # pricing: {input: 0.000003, output: 0.000015}  # USD per token
+#     # max_tokens: 4096           # output cap advertised in /v1/models
+#
+# The context window rides along as `context` (emitted as `max_model_len`):
+#
+#   thinker: {target: strata/Qwen3.8-Flash-Next, context: 270336}
 #
 # Backends that report `max_model_len` themselves (vLLM does) need no hint:
 # the value passes through from the engine to clients.
