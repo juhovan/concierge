@@ -31,6 +31,8 @@ BG_IDENTITY_PRIORITY = MAX_PRIORITY
 # behind the router.
 DEFAULT_MAX_REQUEST_BODY_MB = 16
 
+REASONING_LEVELS = ("minimal", "low", "medium", "high", "xhigh", "max")
+
 
 class ConfigError(Exception):
     pass
@@ -86,6 +88,10 @@ class Config:
     # Per-alias context window (tokens) advertised in /v1/models; empty when
     # no alias configures one.
     alias_context: dict[str, int] = field(default_factory=dict)
+    # Per-alias reasoning capabilities advertised in /v1/models, only when
+    # the alias declares them: {"reasoning": bool, "levels": [..],
+    # "accepts_none": bool}. Empty for aliases configured without.
+    alias_reasoning: dict[str, dict] = field(default_factory=dict)
     priorities: tuple[int, ...] = DEFAULT_PRIORITIES
     api_keys: tuple[ApiKey, ...] = ()
     # Largest accepted request body, in MiB (applied as aiohttp client_max_size).
@@ -207,25 +213,73 @@ def _backend(raw: dict, defaults: dict) -> Backend:
     )
 
 
+def _alias_reasoning(name: str, value: dict) -> dict | None:
+    """The reasoning capabilities of an alias mapping, or None when the
+    alias declares none. `reasoning: true` is the capability flag clients
+    look for; `levels` needs it, and `default_level` must be one of `levels`.
+    """
+    declared = {"reasoning", "levels", "default_level", "accepts_none"} & set(value)
+    if not declared:
+        return None
+    is_reasoning = value.get("reasoning", False)
+    if not isinstance(is_reasoning, bool):
+        raise ConfigError(f"alias {name}: reasoning must be true or false, got {is_reasoning!r}")
+    levels = value.get("levels")
+    if levels is not None and not is_reasoning:
+        raise ConfigError(f"alias {name}: levels needs reasoning: true")
+    if levels is not None:
+        if not isinstance(levels, list) or not levels:
+            raise ConfigError(f"alias {name}: levels must be a non-empty list, got {levels!r}")
+        for level in levels:
+            if level not in REASONING_LEVELS:
+                raise ConfigError(
+                    f"alias {name}: unknown reasoning level {level!r}; "
+                    f"allowed: {', '.join(REASONING_LEVELS)}")
+    default_level = value.get("default_level")
+    if default_level is not None:
+        if levels is None:
+            raise ConfigError(f"alias {name}: default_level needs levels")
+        if default_level not in levels:
+            raise ConfigError(
+                f"alias {name}: default_level {default_level!r} is not in levels {levels}")
+    accepts_none = value.get("accepts_none", False)
+    if not isinstance(accepts_none, bool):
+        raise ConfigError(
+            f"alias {name}: accepts_none must be true or false, got {accepts_none!r}")
+    caps: dict = {"reasoning": is_reasoning}
+    if levels is not None:
+        caps["levels"] = list(levels)
+    if default_level is not None:
+        caps["default_level"] = default_level
+    if accepts_none:
+        caps["accepts_none"] = True
+    return caps
+
+
 def _aliases(raw_value: object,
-             backends: dict[str, Backend]) -> tuple[dict[str, str], dict[str, int]]:
+             backends: dict[str, Backend]) -> tuple[dict[str, str], dict[str, int], dict[str, dict]]:
     """Validate `aliases:` — every target must be `<configured backend>/<model>`.
 
     The backend part is checkable here and a wrong one cannot be routed at
     all, so it fails at load. Whether the *model* exists on the engine is a
     runtime question and deliberately not checked (see `resolve_model`).
 
-    An alias is either the target string or a mapping `{target, context?}`;
-    the optional `context` is the token window advertised for that alias in
-    `/v1/models` (raw backend models carry the engine's own `max_model_len`
-    instead). Returns `(aliases, alias_context)`.
+    An alias is either the target string or a mapping `{target, context?,
+    reasoning?, levels?, default_level?, accepts_none?}`; `context` is the
+    token window advertised for that alias in `/v1/models` (raw backend
+    models carry the engine's own `max_model_len` instead), and the
+    reasoning keys are the per-row capability metadata `/v1/models` emits
+    for clients that derive an effort ladder from it. Returns
+    `(aliases, alias_context, alias_reasoning)`; an alias declared without
+    the reasoning keys gets no entry in the third dict.
     """
     if raw_value is None:
-        return {}, {}
+        return {}, {}, {}
     if not isinstance(raw_value, dict):
         raise ConfigError("aliases must be a mapping of alias -> <backend>/<model>")
     aliases: dict[str, str] = {}
     contexts: dict[str, int] = {}
+    reasoning: dict[str, dict] = {}
     for name, value in raw_value.items():
         if not isinstance(name, str) or not name:
             raise ConfigError(f"alias without a name: {name!r}")
@@ -234,8 +288,10 @@ def _aliases(raw_value: object,
             # shadow a real `<backend>/<model>` id and list it twice.
             raise ConfigError(f"alias {name!r}: an alias name must not contain '/'")
         context = None
+        caps = None
         if isinstance(value, dict):
-            unknown = set(value) - {"target", "context"}
+            unknown = set(value) - {"target", "context", "reasoning", "levels",
+                                    "default_level", "accepts_none"}
             if unknown:
                 raise ConfigError(f"alias {name}: unknown keys {sorted(map(str, unknown))}")
             target = value.get("target")
@@ -245,6 +301,7 @@ def _aliases(raw_value: object,
                                          or context < 1):
                 raise ConfigError(
                     f"alias {name}: context must be a positive integer, got {context!r}")
+            caps = _alias_reasoning(name, value)
         else:
             target = value
         if not isinstance(target, str) or "/" not in target:
@@ -257,7 +314,9 @@ def _aliases(raw_value: object,
         aliases[name] = target
         if context is not None:
             contexts[name] = context
-    return aliases, contexts
+        if caps is not None:
+            reasoning[name] = caps
+    return aliases, contexts, reasoning
 
 
 def _priorities(raw_value: object) -> tuple[int, ...]:
@@ -351,7 +410,7 @@ def parse_config(raw: dict) -> Config:
         backends[backend.name] = backend
     if not backends:
         raise ConfigError("at least one backend is required")
-    aliases, alias_context = _aliases(raw.get("aliases"), backends)
+    aliases, alias_context, alias_reasoning = _aliases(raw.get("aliases"), backends)
     default_backend = raw.get("default_backend") or next(iter(backends))
     if default_backend not in backends:
         raise ConfigError(f"default_backend {default_backend!r} is not a configured backend")
@@ -368,6 +427,7 @@ def parse_config(raw: dict) -> Config:
         backends=backends,
         aliases=aliases,
         alias_context=alias_context,
+        alias_reasoning=alias_reasoning,
         priorities=priorities,
         api_keys=api_keys,
         max_request_body_mb=_positive_int(raw, "max_request_body_mb",

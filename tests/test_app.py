@@ -365,6 +365,59 @@ def test_models_lists_raw_id_and_its_alias_exactly_once(rig):
     run(scenario())
 
 
+def test_alias_advertises_reasoning_capabilities(rig):
+    async def scenario():
+        r = rig()
+        # Full YAML form through the parser: the mapping carries the
+        # capability keys, the string form stays bare.
+        parsed = parse_config(raw_yaml(aliases={
+            "thinker": {"target": "abyss/fake-model", "reasoning": True,
+                        "levels": ["low", "high", "xhigh"], "accepts_none": True},
+            "grunt": "abyss/other-model",
+        }))
+        await r.start(config_overrides={"aliases": parsed.aliases,
+                                        "alias_reasoning": parsed.alias_reasoning})
+        try:
+            response = await r.client.get("/v1/models", headers=r.headers())
+            assert response.status == 200
+            by_id = {m["id"]: m for m in (await response.json())["data"]}
+            assert by_id["thinker"]["reasoning"] is True
+            assert by_id["thinker"]["supported_reasoning_levels"] == [
+                "none", "low", "high", "xhigh"]
+            assert "supported_reasoning_levels" not in by_id["grunt"]
+            assert "reasoning" not in by_id["grunt"]
+            # Raw backend rows keep passing through bare.
+            assert "reasoning" not in by_id["abyss/fake-model"]
+            # The capability metadata does not affect routing.
+            response = await r.client.post("/v1/chat/completions",
+                                           json=chat_body(model="thinker"), headers=r.headers())
+            assert response.status == 200
+            assert r.fake.requests[-1]["body"]["model"] == "fake-model"
+        finally:
+            await r.close()
+
+    run(scenario())
+
+
+def test_alias_reasoning_only_flag_advertises_no_ladder(rig):
+    async def scenario():
+        r = rig()
+        parsed = parse_config(raw_yaml(aliases={
+            "thinker": {"target": "abyss/fake-model", "reasoning": True},
+        }))
+        await r.start(config_overrides={"aliases": parsed.aliases,
+                                        "alias_reasoning": parsed.alias_reasoning})
+        try:
+            response = await r.client.get("/v1/models", headers=r.headers())
+            by_id = {m["id"]: m for m in (await response.json())["data"]}
+            assert by_id["thinker"]["reasoning"] is True
+            assert "supported_reasoning_levels" not in by_id["thinker"]
+        finally:
+            await r.close()
+
+    run(scenario())
+
+
 def test_unknown_alias_is_404_listing_available_names(rig):
     async def scenario():
         r = rig()

@@ -286,6 +286,17 @@ class ModelCache:
                 context = config.alias_context.get(alias)
                 if context is not None:
                     entry["max_model_len"] = context
+                caps = config.alias_reasoning.get(alias)
+                if caps is not None:
+                    # Per-row capability metadata for clients deriving an
+                    # effort ladder from the listing. "none" first when the
+                    # alias accepts effort off, OpenRouter-style.
+                    entry["reasoning"] = caps["reasoning"]
+                    if caps.get("levels"):
+                        levels = list(caps["levels"])
+                        if caps.get("accepts_none"):
+                            levels.insert(0, "none")
+                        entry["supported_reasoning_levels"] = levels
                 merged.append(entry)
             self._data = merged
             self._at = asyncio.get_running_loop().time()

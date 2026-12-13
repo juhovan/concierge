@@ -80,6 +80,37 @@ def test_alias_mapping_form_carries_an_optional_context():
     assert parse_config(raw(aliases={"grunt": "abyss/m"})).alias_context == {}
 
 
+def test_alias_mapping_form_carries_reasoning_capabilities():
+    config = parse_config(raw(aliases={
+        "thinker": {"target": "abyss/m", "reasoning": True,
+                     "levels": ["low", "high"], "accepts_none": True},
+        "grunt": "abyss/m",
+    }))
+    # The flat routing dict is unchanged.
+    assert config.aliases == {"thinker": "abyss/m", "grunt": "abyss/m"}
+    assert config.alias_reasoning == {
+        "thinker": {"reasoning": True, "levels": ["low", "high"],
+                     "accepts_none": True}}
+    # The reasoning-only flag carries no ladder.
+    config = parse_config(raw(aliases={"thinker": {"target": "abyss/m",
+                                                    "reasoning": True}}))
+    assert config.alias_reasoning == {"thinker": {"reasoning": True}}
+    # default_level and context coexist.
+    config = parse_config(raw(aliases={
+        "thinker": {"target": "abyss/m", "context": 128000, "reasoning": True,
+                    "levels": ["low", "high"], "default_level": "high"}}))
+    assert config.alias_context == {"thinker": 128000}
+    assert config.alias_reasoning == {
+        "thinker": {"reasoning": True, "levels": ["low", "high"],
+                     "default_level": "high"}}
+    # Aliases without the reasoning keys get no capability entry; a string
+    # alias never does.
+    config = parse_config(raw(aliases={"grunt": {"target": "abyss/m"}}))
+    assert config.alias_reasoning == {}
+    assert parse_config(raw(aliases={"grunt": "abyss/m"})).alias_reasoning == {}
+    assert parse_config(raw()).alias_reasoning == {}
+
+
 def test_resolve_without_aliases_matches_backend_for():
     config = parse_config(raw())
     assert config.resolve_model("vllm/Qwen/Qwen3-32B") == config.backend_for("vllm/Qwen/Qwen3-32B")
@@ -109,6 +140,14 @@ def test_bare_name_is_free_only_while_there_are_no_aliases():
     ({"architect": {"target": "abyss/m", "context": 0}}, "positive integer"),
     ({"architect": {"target": "abyss/m", "context": True}}, "positive integer"),
     ({"architect": {"target": "abyss/m", "context": "270336"}}, "positive integer"),
+    ({"architect": {"target": "abyss/m", "reasoning": "yes"}}, "reasoning must be true or false"),
+    ({"architect": {"target": "abyss/m", "accepts_none": "yes"}}, "accepts_none must be true or false"),
+    ({"architect": {"target": "abyss/m", "levels": ["low"]}}, "levels needs reasoning: true"),
+    ({"architect": {"target": "abyss/m", "reasoning": True, "levels": []}}, "non-empty list"),
+    ({"architect": {"target": "abyss/m", "reasoning": True, "levels": "low"}}, "non-empty list"),
+    ({"architect": {"target": "abyss/m", "reasoning": True, "levels": ["turbo"]}}, "unknown reasoning level"),
+    ({"architect": {"target": "abyss/m", "reasoning": True, "levels": ["low"], "default_level": "high"}}, "not in levels"),
+    ({"architect": {"target": "abyss/m", "reasoning": True, "default_level": "low"}}, "default_level needs levels"),
     ({"architect": {"target": "abyss/m", "extra": 1}}, "unknown keys"),
 ])
 def test_rejects_bad_aliases(aliases, message):

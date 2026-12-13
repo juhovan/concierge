@@ -48,6 +48,7 @@ aliases:
 - An alias target is `<backend>/<model>`. The backend part is validated at
   config load (it can never route); the model part is **not** checked against
   the engine's `/v1/models`.
+- An alias mapping may also carry reasoning capabilities — `reasoning: true`, `levels` (allowed effort names, `minimal|low|medium|high|xhigh|max`), `default_level` (must be one of `levels`), `accepts_none` — which `/v1/models` advertises per alias row (`reasoning`, `supported_reasoning_levels` with `"none"` first when `accepts_none`) so clients can derive the right effort ladder without per-client overrides.
 - **Resolution order:** an exact alias hit always resolves to its
   backend+model, with the usual preemption rules of that backend. The
   client keeps its own name everywhere (`response.model`, streamed chunks).

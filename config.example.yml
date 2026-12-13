@@ -57,6 +57,17 @@ models_cache_seconds: 60
 #
 #   qwen: {target: strata/Qwen3.8-Flash-Next, context: 270336}
 #
+# It may also carry reasoning capabilities, advertised per alias in
+# /v1/models so clients can build the right effort ladder without
+# per-client overrides:
+#
+#   thinker:
+#     target: strata/Qwen3.8-Flash-Next
+#     reasoning: true          # capability flag clients look for
+#     levels: [low, high, xhigh]  # allowed effort names
+#     accepts_none: true       # "off"/none is an accepted effort
+#     # default_level: low      # must be one of `levels`
+#
 # Backends that report `max_model_len` themselves (vLLM does) need no hint:
 # the value passes through from the engine to clients.
 #
