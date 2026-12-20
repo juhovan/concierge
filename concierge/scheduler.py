@@ -29,7 +29,9 @@ class Job:
     def __init__(self, lane: str, backend: Backend, body: dict, model: str, upstream_model: str,
                  session_header: str | None, priority: int = 3,
                  key_name: str | None = None,
-                 user_agent: str = "", client_id: str = "") -> None:
+                 user_agent: str = "", client_id: str = "",
+                 session_id: str = "", flow_id: str = "",
+                 key_priority: int = 3) -> None:
         self.lane = lane
         self.priority = priority
         self.key_name = key_name
@@ -37,6 +39,14 @@ class Job:
         # middleware): never auth, never priority, only traffic labelling.
         self.user_agent = user_agent
         self.client_id = client_id
+        # Display-only per-session/flow labels for the session stats registry
+        # (app.session_stats). "" = the client sent no id; such requests stay
+        # in the global counters only.
+        self.session_id = session_id
+        self.flow_id = flow_id
+        # The key default before any header/path override: the baseline the
+        # session stats compare against for `est_saved_s`.
+        self.key_priority = key_priority
         self.backend = backend
         self.body = body
         self.model = model
@@ -58,6 +68,52 @@ class Job:
         self.abandoned = False
         self.failed_sent = False
         self.error: tuple[int, object] | None = None
+        # Per-request session-stats counters: how many times this request was
+        # preempted mid-answer and resumed after it (segment counts; the
+        # global `preemptions` counter stays scheduler-trigger based).
+        self.preempt_count = 0
+        self.resume_count = 0
+        # Timing/tokens for the session stats (app.py), filled as the request
+        # progresses. Wall clock (time.monotonic), seconds.
+        self.submitted_at: float = 0.0  # accepted by the handler
+        self.queued_at: float = 0.0     # entered the queue, before the current submit
+        self.segment_started_at: float | None = None  # first token of the current segment
+        self.wait_s: float = 0.0           # submitted -> admitted, all segments
+        self.wait_count: int = 0           # queue waits, incl. re-queue after preemption
+        self._waiting = False              # currently queued (wait clock running)
+        self.resume_wait_s: float = 0.0    # the waiting part of resumed segments
+        self.run_s: float = 0.0            # actively generating, all segments
+        self.usage_prompt_tokens: int = 0
+        self.usage_completion_tokens: int = 0
+        self.usage_total_tokens: int = 0
+
+    def record_admit(self, now: float) -> None:
+        """The job was admitted to a slot; account the wait just ended. The
+        wait runs from the last queue entry (`queued_at`, set before every
+        submit, including a re-queue after preemption)."""
+        if not self._waiting:
+            return
+        self._waiting = False
+        segment_wait = max(0.0, now - self.queued_at)
+        self.wait_s += segment_wait
+        self.wait_count += 1
+        if self.resuming:
+            self.resume_wait_s += segment_wait
+
+    def record_requeue(self) -> None:
+        """A resumed segment re-enters the queue: a second wait starts."""
+        self._waiting = True
+
+    def record_generate(self, now: float) -> None:
+        """The segment reached its first upstream token: generation starts."""
+        self.segment_started_at = now
+
+    def record_segment_end(self, now: float) -> None:
+        """A segment ended (finish, failure, preemption or abandon); account
+        the generating part just ended."""
+        if self.segment_started_at is not None:
+            self.run_s += max(0.0, now - self.segment_started_at)
+            self.segment_started_at = None
 
     @property
     def preemptable(self) -> bool:
@@ -239,12 +295,17 @@ class BackendScheduler:
         }
         by_key: dict[str, dict[str, int]] = {}
         by_user_agent: dict[str, dict[str, int]] = {}
+        by_session: dict[str, dict[str, int]] = {}
 
         def tally(job: Job, field: str) -> None:
             entry = by_key.setdefault(job.key_name or "?", {"in_flight": 0, "queued": 0})
             entry[field] += 1
             bucket = by_user_agent.setdefault(job.user_agent, {"in_flight": 0, "queued": 0})
             bucket[field] += 1
+            if job.session_id:
+                session_bucket = by_session.setdefault(job.session_id,
+                                                      {"in_flight": 0, "queued": 0})
+                session_bucket[field] += 1
 
         for job in self._running:
             tally(job, "in_flight")
@@ -264,6 +325,7 @@ class BackendScheduler:
             "by_priority": by_priority,
             "by_key": by_key,
             "by_user_agent": by_user_agent,
+            "by_session": by_session,
             "bg_paused": self.bg_paused(),
         }
 

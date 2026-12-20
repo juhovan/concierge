@@ -273,6 +273,11 @@ The page shows:
   share one token (`(none)` when the client sent none). These tags are
   display-only labels — attacker-controlled text, sanitized and escaped —
   never consulted for auth or priority; the key remains the only identity.
+- **Traffic by session**: the ten most recently active `X-Session-Id`
+  sessions with their request counts, summed tokens, admission wait,
+  generation time, completion throughput and the rough `est_saved_s`
+  lane estimate (see below); flow-level detail lives in `/stats`. Requests
+  without a session id stay in the global counters only.
 - live counters — accepted requests, finished ok / failed upstream / abandoned
   client, preemptions triggered, resumptions started — plus uptime (the
   per-level `accepted_p<n>` counters are `/stats`-only, not on the page);
@@ -286,11 +291,69 @@ the old two-lane spelling), accepted_p1..accepted_p5, finished_ok,
 failed_upstream, abandoned_client, preemptions, resumptions}, by_priority:
 {"<level>": {in_flight, queued}}, by_key: {name: {in_flight, queued,
 accepted, user_agent, client_id}}, by_user_agent: {"<user-agent>": {in_flight,
-queued, accepted}}, backends: [{name, base_url, limit, cancel, resume,
-preempt, pause_bg_during_chat, completions, running: [{model, lane, priority,
-key, preempted, resuming, started}], queues: {resume}, by_priority: {…},
-by_key: {…}, bg_paused}], aliases: {…}}`.
+queued, accepted}}, sessions: {"<session-id>": {…session metrics…, flows:
+{"<flow-id>": {…same metrics…}}}}, backends: [{name, base_url, limit, cancel,
+resume, preempt, pause_bg_during_chat, completions, running: [{model, lane,
+priority, key, preempted, resuming, started}], queues: {resume},
+by_priority: {…}, by_key: {…}, bg_paused}], aliases: {…}}`.
 `version` comes from `concierge.__version__`.
+
+## Per-session usage stats (`X-Session-Id`)
+
+Clients that want per-session visibility send two display-only headers:
+
+- `X-Session-Id` — names the session. Without it, the session-slot header
+  Claude Code already sends, `X-Claude-Code-Session-Id`, attributes the
+  traffic with no client change; an explicit `X-Session-Id` wins. A request
+  with neither stays in the global counters only — the session map holds
+  only seen ids.
+- `X-Flow-Id` — optionally splits a session into flows (one agent task, one
+  conversation turn). Requests with a session id but no flow id land in the
+  session's unnamed (`""`) flow bucket, so every tracked request appears in
+  exactly one flow plus the session totals.
+
+Both are sanitized exactly like `X-Client-Id`/`User-Agent` tags: control
+characters collapse to single spaces, truncated to 120 characters, HTML-
+escaped where rendered. They never affect auth, priority or routing, never
+contain key values, and only ever appear as labels.
+
+Every session and flow entry carries: `accepted`, `ok`, `failed`,
+`abandoned` (mutually exclusive outcomes, like the global counters),
+`preempted`/`resumed` (how many of its requests were preempted mid-answer
+and resumed — per-request segment counts), summed `prompt_tokens` /
+`completion_tokens` / `total_tokens` (derived from the halves when the
+engine reports no total), `wait_s` + `wait_count` (total admission waiting
+and how many queue waits it took, including re-queue after preemption),
+`resume_wait_s`, `run_s` (actively generating), `wall_s` (accepted →
+finished), `tokens_per_s` (`completion_tokens / run_s`, guarded against
+divide-by-zero), `priorities` (accepts per priority level), and `est_saved_s`.
+Session rows additionally carry live `in_flight`/`queued` and the nested
+`flows` map.
+
+**`est_saved_s` is an estimate, not a measurement.** For a request that ran
+at a priority level better (lower) than its key's default, it adds
+`max(0, mean_wait[default] - actual_wait)` — the gap between the rolling mean
+admission wait of requests at the key's default level (last 50 finished
+requests per level, global across sessions: one engine, one queue) and what
+this request actually waited. It is not boosted (ran at or worse than the key
+default), did not wait, or the baseline level has no samples yet: 0 — never
+invented. Caveats: the baseline is a mean over whatever ran at that level,
+not a controlled comparison; concurrency, model and prompt size dominate
+real wait times. Treat it as a rough "the lane worked" indicator, not an SLA
+number. On the legacy `/v1/completions` endpoint `run_s`/`tokens_per_s` are
+measured from the whole upstream call (the endpoint parses no deltas, so
+there is no first-token split), and its outcome is mapped onto the session
+counters from the handler's own result (ok / failed / abandoned).
+
+**Retention** (constants in `concierge/session_stats.py`, no config knobs):
+at most `MAX_SESSIONS = 1000` sessions; a session idle longer than
+`SESSION_TTL_S = 24 * 3600` is swept from the registry; over the cap the
+least-recently-active sessions are evicted (LRU). Each session keeps at most
+`MAX_FLOWS_PER_SESSION = 100` flow buckets, the least-recently-created first
+out (flow buckets carry no separate idle clock — they are accepted and
+finished at the same moments as their session), so one session id with
+unique flow ids cannot grow the map without limit. Stats are process-local
+and reset with the container.
 
 **Auth:** `/` and `/stats` sit behind the same bearer middleware as `/v1/*` —
 only `/healthz` stays open. The nginx site injects concierge's own token for
@@ -362,7 +425,15 @@ preemption of every running worse level for a waiting better one
 preemptibility), non-streaming clients, the
 `/v1/completions` 404 and its passthrough when `completions: true`, the
 landing page and `/stats` (content, shape, per-priority and per-key stats,
-counter movement, queue-depth snapshots, auth, no key-value leakage).
+counter movement, queue-depth snapshots, auth, no key-value leakage), and
+the per-session stats registry (header resolution and the Claude Code
+fallback, label sanitization/truncation/escaping, per-session and per-flow
+aggregation for streaming and non-streaming requests, outcome accounting
+including failures and preemption/resume counts, the wait/run/wall and
+`tokens_per_s` math, `est_saved_s` boosted vs not and its clamping, LRU cap
+and TTL eviction plus the per-session flow cap, the legacy endpoint's
+timing/usage/outcome accounting, the priority-level snap recorded in
+`priorities`, the `/stats` shape).
 
 Renovate is enabled by [`renovate.json`](renovate.json) (house config, same
 extends as trollaus/abyss-image): the `FROM python:3.13.18-slim` tag, the pins

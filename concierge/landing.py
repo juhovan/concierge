@@ -140,6 +140,27 @@ _SCRIPT = """
             uas.appendChild(tr);
           });
         }
+        var ses = document.getElementById("sessions-body");
+        if (ses) {
+          ses.textContent = "";
+          // /stats is a JSON object, so JavaScript enumerates integer-like
+          // ids ("123") first: a refresh can reorder such ids against the
+          // server-rendered newest-first order. Accepted — same sessions,
+          // display order only.
+          var ids = Object.keys(s.sessions || {}).slice(0, 10);
+          ids.forEach(function (id) {
+            var e = s.sessions[id], tr = document.createElement("tr");
+            tr.appendChild(tcell(id || "(empty)"));
+            tr.appendChild(cell(e.accepted));
+            tr.appendChild(cell(e.total_tokens));
+            tr.appendChild(cell(e.wait_s));
+            tr.appendChild(cell(e.run_s));
+            tr.appendChild(cell(e.tokens_per_s));
+            tr.appendChild(cell(e.est_saved_s));
+            tr.appendChild(cell(Object.keys(e.flows || {}).length));
+            ses.appendChild(tr);
+          });
+        }
       })
       .catch(function () {});
   }
@@ -442,10 +463,46 @@ def _curl(config: Config) -> str:
             f"<code>/p{config.priorities[0]}/v1/chat/completions</code>.</p>")
 
 
+def _sessions(sessions: dict[str, dict], limit: int = 10) -> str:
+    """Compact per-session usage table: the most recently active sessions
+    (the registry hands them over newest-first), capped at `limit` rows.
+    Session/flow ids are attacker-controlled header labels, so rows are
+    control-flattened and escaped like every other cell; the JS refresh
+    rebuilds them from /stats. The numbers are lifetime sums per session —
+    see the README for the metric definitions and the est_saved_s caveat."""
+    if not sessions:
+        return ('<p class="mut">No session stats yet: they appear when a client '
+                'sends <code>X-Session-Id</code> (or the Claude Code '
+                '<code>X-Claude-Code-Session-Id</code> header) — display-only '
+                'labels, never identities.</p>')
+    rows = "".join(
+        f'<tr><td><code>{_e(_flat(session_id)) or "(empty)"}</code></td>'
+        f'<td class="num">{entry.get("accepted", 0)}</td>'
+        f'<td class="num">{entry.get("total_tokens", 0)}</td>'
+        f'<td class="num">{entry.get("wait_s", 0)}</td>'
+        f'<td class="num">{entry.get("run_s", 0)}</td>'
+        f'<td class="num">{entry.get("tokens_per_s", 0)}</td>'
+        f'<td class="num">{entry.get("est_saved_s", 0)}</td>'
+        f'<td class="num">{len(entry.get("flows") or {})}</td></tr>'
+        for session_id, entry in list(sessions.items())[:limit])
+    return ('<table id="sessions"><tr><th>Session</th><th>Requests</th>'
+            "<th>Tokens</th><th>Wait s</th><th>Run s</th><th>Tokens/s</th>"
+            "<th>Est. saved s</th><th>Flows</th></tr>"
+            f'<tbody id="sessions-body">{rows}</tbody></table>'
+            '<p class="mut">Per-session usage from the <code>X-Session-Id</code> / '
+            '<code>X-Claude-Code-Session-Id</code> and <code>X-Flow-Id</code> '
+            'headers (truncated, one line, display-only labels): requests, summed '
+            'upstream tokens, admission wait, generation time, completion '
+            'throughput, and the rough est_saved_s lane estimate (see README — '
+            'an estimate, not a measurement). Flow-level detail is in '
+            '<code>/stats</code>.</p>')
+
+
 def render_index(config: Config, schedulers: dict[str, BackendScheduler],
                  counters: dict[str, int], uptime_seconds: float, origin: str,
                  by_key: dict[str, dict] | None = None,
-                 by_user_agent: dict[str, dict] | None = None) -> str:
+                 by_user_agent: dict[str, dict] | None = None,
+                 sessions: dict[str, dict] | None = None) -> str:
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -474,6 +531,8 @@ can cancel.</p>
 {_keys(by_key or {})}
 <h2>Traffic by client</h2>
 {_traffic(by_user_agent or {})}
+<h2>Traffic by session</h2>
+{_sessions(sessions or {})}
 <h2>Requests</h2>
 {_requests(counters, uptime_seconds)}
 <h2>Try it</h2>

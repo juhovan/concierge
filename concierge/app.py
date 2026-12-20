@@ -55,6 +55,7 @@ from . import __version__
 from .config import BG_IDENTITY_PRIORITY, CANCEL_STRATA, CHAT_IDENTITY_PRIORITY, MAX_PRIORITY, ApiKey, Config
 from .landing import COUNTER_KEYS, render_index
 from .scheduler import BackendScheduler, Job
+from .session_stats import SessionStats
 from .sse import ClientGone, SSEParser, Streamer, role_only
 
 log = logging.getLogger("concierge")
@@ -235,6 +236,19 @@ def make_auth_middleware(config: Config):
         # but the status page. Keys remain the only identity.
         request["user_agent"] = _client_label(request.headers.get("User-Agent"), 200)
         request["client_id"] = _client_label(request.headers.get("X-Client-Id"), 120)
+        # Display-only session/flow labels for the session stats. `X-Session-Id`
+        # names the session/flow; without it, the session slot header Claude
+        # Code already sends attributes the traffic with no client change.
+        # Empty = the client sent neither: such requests stay in the global
+        # counters only. Sanitized like every other label; never auth, never
+        # priority.
+        request["session_id"] = _client_label(
+            request.headers.get("X-Session-Id")
+            or request.headers.get("X-Claude-Code-Session-Id"), 120)
+        request["flow_id"] = _client_label(request.headers.get("X-Flow-Id"), 120)
+        # The key default before any header/path override: the baseline the
+        # session stats compare against for est_saved_s.
+        request["key_priority"] = identity.priority
         return await handler(request)
 
     return auth
@@ -436,6 +450,8 @@ async def _handle_event(job: Job, event: str | None, payload: bytes | None, stre
         job.jid = str(chunk["id"])
         if not job.started:
             job.started = True
+            if job.segment_started_at is None:
+                job.record_generate(time.monotonic())
             if job.scheduler is not None:
                 await job.scheduler.wake()
     if "error" in chunk:
@@ -507,6 +523,7 @@ async def _run_segment(job: Job, session: ClientSession, streamer: Streamer | No
             while True:
                 if job.preempt.is_set() and not job.segment_finished:
                     job.preempted = True
+                    job.preempt_count += 1  # this request lost its slot mid-answer
                     break
                 try:
                     data = await asyncio.wait_for(resp.content.read(65536), timeout=backend.heartbeat_seconds)
@@ -523,10 +540,12 @@ async def _run_segment(job: Job, session: ClientSession, streamer: Streamer | No
                     # blocked: the stream then ends before the top-of-loop check.
                     if job.preempt.is_set() and not job.segment_finished:
                         job.preempted = True
+                        job.preempt_count += 1
                     break
                 for event, payload in parser.feed(data):
                     if job.preempt.is_set() and not job.segment_finished:
                         job.preempted = True
+                        job.preempt_count += 1
                         break
                     try:
                         await _handle_event(job, event, payload, streamer)
@@ -544,6 +563,7 @@ async def _run_segment(job: Job, session: ClientSession, streamer: Streamer | No
         if not job.abandoned:
             await _fail(job, streamer, 502, f"upstream {backend.name}: {exc}")
     finally:
+        job.record_segment_end(time.monotonic())
         if watcher is not None:
             if job.preempted:
                 with contextlib.suppress(Exception):
@@ -561,8 +581,11 @@ async def _run_job(job: Job, scheduler: BackendScheduler, session: ClientSession
     resuming = False
     while True:
         job.resuming = resuming
+        job.queued_at = time.monotonic()  # every submit queues: the wait clock starts here
+        job.record_requeue()
         await scheduler.submit(job)
         await _wait_admitted(job, streamer)
+        job.record_admit(time.monotonic())
         try:
             if not job.abandoned:
                 await _run_segment(job, session, streamer)
@@ -574,6 +597,7 @@ async def _run_job(job: Job, scheduler: BackendScheduler, session: ClientSession
             job.preempted = False
             job.preempt.clear()
             resuming = True
+            job.resume_count += 1  # this re-submit continues the preempted segment
             counters["resumptions"] += 1  # this submit re-runs the preempted segment
             continue
         return
@@ -631,10 +655,12 @@ def _count_finished(counters: dict[str, int], job: Job) -> None:
 def _count_accepted(app: web.Application, job: Job, scheduler: BackendScheduler) -> None:
     """Accepted = passed validation and routing. Per lane (unchanged keys),
     per priority level (`accepted_p<n>` for the exposed levels), per key
-    name and per (truncated) User-Agent — the attribution counters. Job
-    priority is the scheduler's level snap, matching what the queue and
-    stats use. UA/client tags are display labels: the key that
-    authenticated remains the only identity."""
+    name and per (truncated) User-Agent — the attribution counters. The
+    priority recorded is the scheduler's level snap (the level the job
+    actually runs at), matching the queue and stats. UA/client tags are
+    display labels: the key that authenticated remains the only identity.
+    Session/flow ids (when the client sent any) ride the bounded
+    session-stats registry."""
     counters: dict[str, int] = app["counters"]
     counters["accepted_" + job.lane] += 1
     level = scheduler.level_for(job.priority)
@@ -647,6 +673,48 @@ def _count_accepted(app: web.Application, job: Job, scheduler: BackendScheduler)
     # Last request seen per key, for the status page's "who uses this key".
     app["key_labels"][name] = {"user_agent": job.user_agent, "client_id": job.client_id}
     _bump_ua(app, job.user_agent)
+    if job.session_id:
+        app["session_stats"].accept(job.session_id, job.flow_id, level)
+
+
+def _fold_usage(job: Job, usage: dict) -> None:
+    """Fold one upstream usage dict into the job's token counters
+    (`job.usage_*`, what the session stats read). Best-effort: values that
+    are not integers add nothing. The registry derives `total_tokens` from
+    the halves when the engine reported only the halves."""
+    prompt = usage.get("prompt_tokens")
+    completion = usage.get("completion_tokens")
+    total = usage.get("total_tokens")
+    try:
+        job.usage_prompt_tokens += int(prompt) if prompt else 0
+        job.usage_completion_tokens += int(completion) if completion else 0
+        job.usage_total_tokens += int(total) if total else 0
+    except (TypeError, ValueError):
+        return
+
+
+def _count_session(app: web.Application, job: Job, outcome: str | None = None) -> None:
+    """Account one finished request in the session-stats registry (no-op
+    without a session id). `outcome` overrides the default derivation from
+    the job (the legacy endpoint's outcome is a local variable, not a job
+    field); the chat path derives it here, mutually exclusive like the
+    global finish counters."""
+    if not job.session_id:
+        return
+    if outcome is None:
+        if job.abandoned:
+            outcome = "abandoned"
+        elif job.error is not None:
+            outcome = "failed"
+        else:
+            outcome = "ok"
+    # The chat path accumulates streaming usage in `job.accum.usage` (the
+    # last usage chunk is the whole request's usage); fold it into the
+    # counters the registry reads. The legacy endpoint folds its JSON usage
+    # into the same counters directly (no accumulator involved).
+    if isinstance(job.accum.usage, dict):
+        _fold_usage(job, job.accum.usage)
+    app["session_stats"].finish(job.session_id, job.flow_id, job, outcome)
 
 
 # The UA header is attacker-controlled free text, so its bucket map is
@@ -738,11 +806,34 @@ def _global_by_user_agent(app: web.Application) -> dict[str, dict[str, int]]:
     return by_ua
 
 
+def _global_by_session(app: web.Application) -> dict[str, dict]:
+    """The session-stats registry: per (session, flow) usage — requests,
+    tokens, wait/run time, throughput and the est_saved_s lane estimate —
+    with live in-flight/queued merged in from the scheduler snapshots.
+    Sessions appear only when a client sent `X-Session-Id` or
+    `X-Claude-Code-Session-Id`; requests without an id stay in the global
+    counters. The ids are sanitized display labels, never identities."""
+    sessions = app["session_stats"].snapshot()
+    live: dict[str, dict[str, int]] = {}
+    for scheduler in app["schedulers"].values():
+        for session_id, entry in scheduler.snapshot()["by_session"].items():
+            bucket = live.setdefault(session_id, {"in_flight": 0, "queued": 0})
+            bucket["in_flight"] += entry["in_flight"]
+            bucket["queued"] += entry["queued"]
+    for session_id, session in sessions.items():
+        row = dict(session)
+        entry = live.get(session_id, {"in_flight": 0, "queued": 0})
+        row["in_flight"] = entry["in_flight"]
+        row["queued"] = entry["queued"]
+        sessions[session_id] = row
+    return sessions
+
+
 async def handle_index(request: web.Request) -> web.Response:
     app = request.app
     page = render_index(app["config"], app["schedulers"], _counters(app), _uptime(app),
                         _request_origin(request), _global_by_key(app),
-                        _global_by_user_agent(app))
+                        _global_by_user_agent(app), _global_by_session(app))
     return web.Response(text=page, content_type="text/html", charset="utf-8")
 
 
@@ -784,6 +875,7 @@ def _stats_payload(app: web.Application) -> dict:
         "by_priority": _global_by_priority(app),
         "by_key": _global_by_key(app),
         "by_user_agent": _global_by_user_agent(app),
+        "sessions": _global_by_session(app),
         "backends": backends,
         "aliases": dict(config.aliases),
     }
@@ -835,8 +927,12 @@ async def handle_chat(request: web.Request) -> web.Response:
         key_name=request["key_name"],
         user_agent=request["user_agent"],
         client_id=request["client_id"],
+        session_id=request["session_id"],
+        flow_id=request["flow_id"],
+        key_priority=request["key_priority"],
     )
     counters: dict[str, int] = request.app["counters"]
+    job.submitted_at = time.monotonic()  # the wall/run/wait clocks start here
     _count_accepted(request.app, job, schedulers[backend.name])
     scheduler = schedulers[backend.name]
     streamer: Streamer | None = None
@@ -847,12 +943,19 @@ async def handle_chat(request: web.Request) -> web.Response:
         streamer = Streamer(response)
     await _run_job(job, scheduler, session, streamer, counters)
     _count_finished(counters, job)
+    _count_session(request.app, job)
     if response is not None:
         if not job.abandoned and not job.failed_sent:
             with contextlib.suppress(ClientGone):
                 await streamer.done()
         return response
     return _final_json(job)
+
+
+# The legacy endpoint's local outcome strings -> session-stats outcomes (its
+# outcome never lands on the job, so _count_session cannot derive it).
+_LEGACY_OUTCOME = {"finished_ok": "ok", "failed_upstream": "failed",
+                   "abandoned_client": "abandoned"}
 
 
 async def handle_completions(request: web.Request) -> web.Response:
@@ -890,12 +993,19 @@ async def handle_completions(request: web.Request) -> web.Response:
         key_name=request["key_name"],
         user_agent=request["user_agent"],
         client_id=request["client_id"],
+        session_id=request["session_id"],
+        flow_id=request["flow_id"],
+        key_priority=request["key_priority"],
     )
     counters: dict[str, int] = request.app["counters"]
+    job.submitted_at = time.monotonic()  # the wall/run/wait clocks start here
     _count_accepted(request.app, job, schedulers[backend.name])
     scheduler = schedulers[backend.name]
+    job.queued_at = job.submitted_at
+    job.record_requeue()  # every submit queues: the wait clock starts here
     await scheduler.submit(job)
     await job.admit.wait()
+    job.record_admit(time.monotonic())  # the wait just ended: account it
     # No preempt/resume path here, so one job is at most one upstream attempt:
     # outcome defaults to upstream failure (a raised connect/read error is one),
     # flips on the upstream status, and to abandoned when a stream write proves
@@ -909,11 +1019,20 @@ async def handle_completions(request: web.Request) -> web.Response:
             # The legacy endpoint forwards the client's own `stream` flag, so
             # don't ask a JSON client's upstream for SSE.
             headers["Accept"] = "application/json"
+        # The legacy endpoint parses no deltas, so the whole upstream call is
+        # this request's generation (run_s); the segment end is accounted in
+        # the finally below.
+        job.record_generate(time.monotonic())
         timeout = ClientTimeout(total=None, sock_connect=backend.connect_timeout, sock_read=backend.read_timeout)
         async with session.post(backend.url("/completions"), json=upstream_body,
                                 headers=headers, timeout=timeout) as resp:
             if resp.status == 200:
                 outcome = "finished_ok"
+            if not client_stream:
+                # Best-effort token accounting for the JSON answer: the legacy
+                # endpoint forwards it raw, so only a parseable body with
+                # usage contributes; a stream is passed through untouched.
+                _count_upstream_usage(job, await resp.text())
             if client_stream:
                 response = web.StreamResponse(status=resp.status, headers=_sse_headers())
                 await response.prepare(request)
@@ -930,6 +1049,24 @@ async def handle_completions(request: web.Request) -> web.Response:
     finally:
         counters[outcome] += 1
         await scheduler.release(job)
+        job.record_segment_end(time.monotonic())
+        # This handler's outcome is a local variable (no job.error/abandoned
+        # field is set here), so it is mapped into the session outcome.
+        _count_session(request.app, job, _LEGACY_OUTCOME[outcome])
+
+
+def _count_upstream_usage(job: Job, text: str) -> None:
+    """Fold a non-streaming upstream answer's `usage` into the job's token
+    counters. Best-effort: a body that is not JSON (or has no usage) adds
+    nothing. `total_tokens` is derived when the engine reported only the
+    halves."""
+    try:
+        payload = json.loads(text)
+    except ValueError:
+        return
+    usage = payload.get("usage") if isinstance(payload, dict) else None
+    if isinstance(usage, dict):
+        _fold_usage(job, usage)
 
 
 # --------------------------------------------------------------------------- app
@@ -960,6 +1097,9 @@ async def create_app(config: Config) -> web.Application:
     # accepts per User-Agent ("" = the client sent none).
     app["key_labels"] = {}
     app["ua_counters"] = {}
+    # Bounded per-session / per-flow usage stats keyed by the sanitized
+    # X-Session-Id / X-Claude-Code-Session-Id and X-Flow-Id headers.
+    app["session_stats"] = SessionStats()
 
     app.router.add_get("/", handle_index)
     app.router.add_get("/stats", handle_stats)
