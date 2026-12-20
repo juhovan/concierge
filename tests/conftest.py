@@ -29,6 +29,15 @@ class FakeUpstream:
       * anything else — emit its tokens immediately
     A request with `strata_resume: true` is the resumed segment and emits the
     continuation tokens only, like a real snapshot resume would.
+
+    `x_test_delay` in the request body sleeps that many seconds before the
+    last token (a slow engine, so the run/wait split is measurable — the
+    first token still arrives promptly, so the job starts generating).
+
+    `x_test_usage` in the request body makes the fake emit a usage chunk
+    before the finish chunk (streaming usage, like an engine with
+    `stream_options: {"include_usage": true}`), so token accounting is
+    end-to-end testable.
     """
 
     def __init__(self) -> None:
@@ -81,6 +90,12 @@ class FakeUpstream:
         jid = f"job-{self._next}"
         cancelled = asyncio.Event()
         self.jobs[jid] = cancelled
+        delay = body.get("x_test_delay")
+        if not isinstance(delay, (int, float)) or delay <= 0:
+            delay = None
+        usage = body.get("x_test_usage")
+        if not isinstance(usage, dict):
+            usage = None
         messages = body.get("messages") or []
         # A resumed segment is the original request plus the partial assistant turn;
         # the first segment of a background job also carries strata_resume (it makes
@@ -94,9 +109,11 @@ class FakeUpstream:
         await resp.prepare(request)
         try:
             await self._send(resp, self._chunk(jid, model, role="assistant"))
-            for token in tokens:
+            for i, token in enumerate(tokens):
                 if cancelled.is_set():
                     break
+                if delay and i == len(tokens) - 1:
+                    await asyncio.sleep(delay)
                 await self._send(resp, self._chunk(jid, model, content=token))
                 if mode == "stall" and not resume:
                     self.produced.set()
@@ -104,6 +121,12 @@ class FakeUpstream:
                     if cancelled.is_set():
                         break
             if not cancelled.is_set():
+                if usage is not None:
+                    # Usage rides its own final chunk, then the finish chunk,
+                    # like an engine with stream_options.include_usage.
+                    await self._send(resp, {"id": jid, "object": "chat.completion.chunk",
+                                            "created": 1, "model": model,
+                                            "choices": [], "usage": usage})
                 await self._send(resp, self._chunk(jid, model, finish="stop"))
                 await resp.write(b"data: [DONE]\n\n")
         except (ConnectionError, asyncio.CancelledError):
@@ -118,8 +141,15 @@ class FakeUpstream:
     async def _completions(self, request: web.Request) -> web.Response:
         body = await request.json()
         self.requests.append({"body": body, "headers": dict(request.headers)})
-        return web.json_response({"object": "text_completion",
-                                  "choices": [{"index": 0, "text": "done", "finish_reason": "stop"}]})
+        delay = body.get("x_test_delay")
+        if isinstance(delay, (int, float)) and delay > 0:
+            await asyncio.sleep(delay)
+        answer = {"object": "text_completion",
+                  "choices": [{"index": 0, "text": "done", "finish_reason": "stop"}]}
+        usage = body.get("usage")
+        if isinstance(usage, dict):
+            answer["usage"] = usage
+        return web.json_response(answer)
 
     @staticmethod
     async def _send(resp: web.StreamResponse, chunk: dict) -> None:
