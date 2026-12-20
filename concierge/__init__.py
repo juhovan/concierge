@@ -1,3 +1,3 @@
 """concierge: OpenAI-compatible front door — stable model aliases plus chat priority."""
 
-__version__ = "0.6.1"
+__version__ = "0.7.0"
