@@ -394,7 +394,8 @@ Release = push a `v<VERSION>` tag: `release.yml` first runs `ci.yml` via
 `workflow_call` (a tag on a red commit cannot ship), then publishes
 `ghcr.io/juhovan/concierge:v<version>` and `:latest` (the `v` is kept in the
 image tag so the pin form matches the git tag; `:latest` only for
-non-prerelease semver). Take the digest from the push
+non-prerelease semver), then opens the GitHub Release for the tag (auto
+notes, `--prerelease` for a `-rc` style tag). Take the digest from the push
 (`docker buildx imagetools inspect ghcr.io/juhovan/concierge:v<version>`) and
 pin it in the role's host vars. The operator supplies the runtime config file
 (same shape as `config.example.yml`, secrets included) as a plain 0600 file
