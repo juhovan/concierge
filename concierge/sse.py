@@ -19,18 +19,51 @@ class Accumulator:
     tool_calls: bool = False
     finish_reason: str | None = None
     usage: dict | None = None
+    # Streamed tool-call pieces, merged by index (the way a non-streaming reply
+    # carries them): index -> {"id", "type", "function": {"name", "arguments"}}.
+    # `feed` appends each piece's name/arguments; `collected_tool_calls` returns
+    # the merged list. Without this a non-streaming client (whose reply is
+    # rebuilt from the accumulated deltas in `_final_json`) would get the
+    # content but lose every tool call the model made.
+    _calls: dict = field(default_factory=dict)
 
     def feed(self, chunk: dict) -> None:
         for choice in chunk.get("choices") or []:
             delta = choice.get("delta") or {}
             self.content += delta.get("content") or ""
             self.reasoning += delta.get("reasoning_content") or ""
-            if delta.get("tool_calls") or delta.get("function_call"):
+            for tc in delta.get("tool_calls") or []:
                 self.tool_calls = True
+                self._merge_call(tc)
+            if delta.get("function_call"):
+                self.tool_calls = True
+                # legacy function_call: one call, its name/arguments appended
+                # across deltas (no index, no nested "function" wrapper).
+                fc = delta["function_call"]
+                cur = self._calls.setdefault(0, {"id": None, "type": "function",
+                                                 "function": {"name": "", "arguments": ""}})
+                cur["function"]["name"] += fc.get("name") or ""
+                cur["function"]["arguments"] += fc.get("arguments") or ""
             if choice.get("finish_reason"):
                 self.finish_reason = choice["finish_reason"]
         if chunk.get("usage"):
             self.usage = chunk["usage"]
+
+    def _merge_call(self, tc: dict) -> None:
+        index = tc.get("index", len(self._calls))
+        cur = self._calls.setdefault(index, {"id": None, "type": "function",
+                                             "function": {"name": "", "arguments": ""}})
+        if tc.get("id"):
+            cur["id"] = tc["id"]
+        if tc.get("type"):
+            cur["type"] = tc["type"]
+        fn = tc.get("function") or {}
+        cur["function"]["name"] += fn.get("name") or ""
+        cur["function"]["arguments"] += fn.get("arguments") or ""
+
+    def collected_tool_calls(self) -> list[dict]:
+        """The merged tool calls in index order, or [] when none were made."""
+        return [self._calls[i] for i in sorted(self._calls)]
 
     def empty(self) -> bool:
         return not self.content and not self.reasoning
@@ -39,6 +72,9 @@ class Accumulator:
         message = {"role": "assistant", "content": self.content}
         if self.reasoning:
             message["reasoning_content"] = self.reasoning
+        calls = self.collected_tool_calls()
+        if calls:
+            message["tool_calls"] = calls
         return message
 
 

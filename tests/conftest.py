@@ -104,11 +104,21 @@ class FakeUpstream:
         mode = body.get("x_test_mode")
         tokens = ["B", "C"] if resume else (["A"] if mode == "stall" else ["Q"])
         model = body.get("model", "")
+        # x_test_tool_calls: a list of streamed tool-call deltas, emitted before
+        # the finish chunk, so the non-streaming rebuild is testable end to end.
+        tool_deltas = body.get("x_test_tool_calls")
+        if not isinstance(tool_deltas, list):
+            tool_deltas = None
 
         resp = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
         await resp.prepare(request)
         try:
             await self._send(resp, self._chunk(jid, model, role="assistant"))
+            for tc in tool_deltas or []:
+                await self._send(resp, {"id": jid, "object": "chat.completion.chunk",
+                                        "created": 1, "model": model,
+                                        "choices": [{"index": 0, "delta": {"tool_calls": [tc]},
+                                                      "finish_reason": None}]})
             for i, token in enumerate(tokens):
                 if cancelled.is_set():
                     break
@@ -127,7 +137,8 @@ class FakeUpstream:
                     await self._send(resp, {"id": jid, "object": "chat.completion.chunk",
                                             "created": 1, "model": model,
                                             "choices": [], "usage": usage})
-                await self._send(resp, self._chunk(jid, model, finish="stop"))
+                finish = "tool_calls" if tool_deltas else "stop"
+                await self._send(resp, self._chunk(jid, model, finish=finish))
                 await resp.write(b"data: [DONE]\n\n")
         except (ConnectionError, asyncio.CancelledError):
             pass
