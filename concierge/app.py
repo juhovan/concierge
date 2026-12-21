@@ -616,6 +616,9 @@ def _final_json(job: Job) -> web.Response:
     calls = job.accum.collected_tool_calls()
     if calls:
         message["tool_calls"] = calls
+    fc = job.accum.collected_function_call()
+    if fc:
+        message["function_call"] = fc
     payload = {
         "id": job.completion_id,
         "object": "chat.completion",

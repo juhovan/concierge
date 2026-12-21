@@ -70,11 +70,40 @@ def test_accumulator_legacy_function_call_pieces_append():
     accum = Accumulator()
     accum.feed({"choices": [{"delta": {"function_call": {"name": "get_weather", "arguments": "{\"ci"}}}]})
     accum.feed({"choices": [{"delta": {"function_call": {"arguments": "ty\": \"Oslo\"}"}}}]})
-    accum.feed({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]})
+    accum.feed({"choices": [{"delta": {}, "finish_reason": "function_call"}]})
+    # A legacy client asks for message.function_call, so the call is rebuilt in
+    # that shape — not folded into tool_calls with a synthesized id.
+    assert accum.assistant_message() == {
+        "role": "assistant",
+        "content": "",
+        "function_call": {"name": "get_weather", "arguments": "{\"city\": \"Oslo\"}"},
+    }
+    assert accum.collected_tool_calls() == []
+
+
+def test_accumulator_tool_call_continuation_without_index_appends():
+    # An engine that omits the index on a continuation delta must not start a
+    # second call: the piece belongs to the call being written.
+    accum = Accumulator()
+    accum.feed({"choices": [{"delta": {"tool_calls": [
+        {"index": 0, "id": "c1", "type": "function",
+         "function": {"name": "get_weather", "arguments": "{\"ci"}}]}}]})
+    accum.feed({"choices": [{"delta": {"tool_calls": [
+        {"function": {"arguments": "ty\": \"Oslo\"}"}}]}}]})
     calls = accum.collected_tool_calls()
     assert len(calls) == 1
-    assert calls[0]["function"]["name"] == "get_weather"
     assert calls[0]["function"]["arguments"] == "{\"city\": \"Oslo\"}"
+
+
+def test_accumulator_empty_counts_tool_calls():
+    # A segment that produced only a tool call is not empty: its partial turn
+    # must be replayed on a resume.
+    accum = Accumulator()
+    assert accum.empty()
+    accum.feed({"choices": [{"delta": {"tool_calls": [
+        {"index": 0, "id": "c1", "type": "function",
+         "function": {"name": "get_weather", "arguments": "{}"}}]}}]})
+    assert not accum.empty()
 
 
 def test_accumulator_without_tool_calls_has_no_tool_calls_key():
