@@ -19,26 +19,84 @@ class Accumulator:
     tool_calls: bool = False
     finish_reason: str | None = None
     usage: dict | None = None
+    # Streamed tool-call pieces, merged by index (the way a non-streaming reply
+    # carries them): index -> {"id", "type", "function": {"name", "arguments"}}.
+    # `feed` appends each piece's name/arguments; `collected_tool_calls` returns
+    # the merged list. Without this a non-streaming client (whose reply is
+    # rebuilt from the accumulated deltas in `_final_json`) would get the
+    # content but lose every tool call the model made.
+    _calls: dict = field(default_factory=dict)
+    # The legacy `function_call` deltas, kept separately: a legacy client asks
+    # for `message.function_call`, so the call is rebuilt in that shape instead
+    # of being folded into `tool_calls` (where it would need a synthesized id).
+    _fn_call: dict = field(default_factory=dict)
 
     def feed(self, chunk: dict) -> None:
         for choice in chunk.get("choices") or []:
             delta = choice.get("delta") or {}
             self.content += delta.get("content") or ""
             self.reasoning += delta.get("reasoning_content") or ""
-            if delta.get("tool_calls") or delta.get("function_call"):
+            for tc in delta.get("tool_calls") or []:
                 self.tool_calls = True
+                self._merge_call(tc)
+            if delta.get("function_call"):
+                self.tool_calls = True
+                # legacy function_call: one call, its name/arguments appended
+                # across deltas (no index, no nested "function" wrapper).
+                fc = delta["function_call"]
+                self._fn_call.setdefault("name", "")
+                self._fn_call.setdefault("arguments", "")
+                self._fn_call["name"] += fc.get("name") or ""
+                self._fn_call["arguments"] += fc.get("arguments") or ""
             if choice.get("finish_reason"):
                 self.finish_reason = choice["finish_reason"]
         if chunk.get("usage"):
             self.usage = chunk["usage"]
 
+    def _merge_call(self, tc: dict) -> None:
+        index = tc.get("index")
+        if index is None:
+            # OpenAI-style streams carry an index; a continuation without one
+            # belongs to the call being written, so it appends to the last one
+            # instead of starting a new call.
+            index = max(self._calls) if self._calls else 0
+        cur = self._calls.setdefault(index, {"id": None, "type": "function",
+                                             "function": {"name": "", "arguments": ""}})
+        if tc.get("id"):
+            cur["id"] = tc["id"]
+        if tc.get("type"):
+            cur["type"] = tc["type"]
+        fn = tc.get("function") or {}
+        cur["function"]["name"] += fn.get("name") or ""
+        cur["function"]["arguments"] += fn.get("arguments") or ""
+
+    def collected_tool_calls(self) -> list[dict]:
+        """The merged tool calls in index order, or [] when none were made."""
+        return [self._calls[i] for i in sorted(self._calls)]
+
+    def collected_function_call(self) -> dict | None:
+        """The legacy `function_call`, or None when the model made no call that
+        way (an emptied name means a stray empty delta, not a call)."""
+        fc = self._fn_call
+        if not fc.get("name") and not fc.get("arguments"):
+            return None
+        return {"name": fc.get("name", ""), "arguments": fc.get("arguments", "")}
+
     def empty(self) -> bool:
-        return not self.content and not self.reasoning
+        # A segment that produced only a tool call is not empty: its partial
+        # turn must be replayed on a resume.
+        return not self.content and not self.reasoning and not self.tool_calls
 
     def assistant_message(self) -> dict:
         message = {"role": "assistant", "content": self.content}
         if self.reasoning:
             message["reasoning_content"] = self.reasoning
+        calls = self.collected_tool_calls()
+        if calls:
+            message["tool_calls"] = calls
+        fc = self.collected_function_call()
+        if fc:
+            message["function_call"] = fc
         return message
 
 

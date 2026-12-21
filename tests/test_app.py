@@ -196,6 +196,36 @@ def test_streaming_response_has_one_id_model_and_done(rig):
     run(scenario())
 
 
+def test_non_streaming_reply_carries_tool_calls(rig):
+    # concierge always streams upstream and rebuilds a non-streaming reply from
+    # the deltas; the tool call the model made must survive that rebuild, or the
+    # client sees finish_reason "tool_calls" with no tool call (the bug).
+    async def scenario():
+        r = rig()
+        await r.start()
+        try:
+            response = await r.client.post(
+                "/v1/chat/completions",
+                json=chat_body(x_test_tool_calls=[
+                    {"index": 0, "id": "call_1", "type": "function",
+                     "function": {"name": "get_weather", "arguments": ""}},
+                    {"index": 0, "function": {"arguments": "{\"city\": \"Helsinki\"}"}},
+                ]),
+                headers=r.headers())
+            assert response.status == 200
+            data = await response.json()
+            choice = data["choices"][0]
+            assert choice["finish_reason"] == "tool_calls"
+            assert choice["message"]["tool_calls"] == [
+                {"id": "call_1", "type": "function",
+                 "function": {"name": "get_weather",
+                              "arguments": "{\"city\": \"Helsinki\"}"}}]
+        finally:
+            await r.close()
+
+    run(scenario())
+
+
 def test_body_above_the_old_1mib_default_is_accepted_under_the_configured_cap(rig):
     """A ~1.2 MiB transcript would have hit aiohttp's built-in 1 MiB
     `client_max_size` (413 "Maximum request body size 1048576 exceeded.")

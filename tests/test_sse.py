@@ -18,8 +18,98 @@ def test_accumulator_collects_content_reasoning_tools_and_usage():
     assert accum.tool_calls is True
     assert accum.finish_reason == "tool_calls"
     assert accum.usage == {"prompt_tokens": 3, "completion_tokens": 2}
+    # The bare {"index": 0} opener registers the call, so it is now collected
+    # (empty name/arguments until the pieces arrive); the non-streaming reply
+    # must carry it, not drop it.
     assert accum.assistant_message() == {"role": "assistant", "content": "hello",
-                                         "reasoning_content": "think "}
+                                         "reasoning_content": "think ",
+                                         "tool_calls": [{"id": None, "type": "function",
+                                                         "function": {"name": "", "arguments": ""}}]}
+
+
+def test_accumulator_reassembles_streamed_tool_calls():
+    # A non-streaming reply is rebuilt from these deltas, so the pieces of a
+    # streamed tool call must merge back into one call (abyss streams the name
+    # and the argument JSON in separate deltas, and may interleave reasoning).
+    accum = Accumulator()
+    accum.feed({"choices": [{"delta": {"reasoning_content": "let me call it"}}]})
+    accum.feed({"choices": [{"delta": {"tool_calls": [
+        {"index": 0, "id": "call_1", "type": "function",
+         "function": {"name": "get_weather", "arguments": ""}}]}}]})
+    accum.feed({"choices": [{"delta": {"tool_calls": [
+        {"index": 0, "function": {"arguments": "{\"ci"}}]}}]})
+    accum.feed({"choices": [{"delta": {"tool_calls": [
+        {"index": 0, "function": {"arguments": "ty\": \"Helsinki\"}"}}]}}]})
+    accum.feed({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]})
+    assert accum.tool_calls is True
+    assert accum.assistant_message() == {
+        "role": "assistant",
+        "content": "",
+        "reasoning_content": "let me call it",
+        "tool_calls": [{"id": "call_1", "type": "function",
+                       "function": {"name": "get_weather",
+                                    "arguments": "{\"city\": \"Helsinki\"}"}}],
+    }
+
+
+def test_accumulator_merges_parallel_tool_calls_by_index():
+    accum = Accumulator()
+    accum.feed({"choices": [{"delta": {"tool_calls": [
+        {"index": 0, "id": "a", "type": "function", "function": {"name": "read", "arguments": "{\"p\""}}]}}]})
+    accum.feed({"choices": [{"delta": {"tool_calls": [
+        {"index": 1, "id": "b", "type": "function", "function": {"name": "write", "arguments": "{}"}}]}}]})
+    accum.feed({"choices": [{"delta": {"tool_calls": [
+        {"index": 0, "function": {"arguments": ": \"x\"}"}}]}}]})
+    calls = accum.collected_tool_calls()
+    assert [c["function"]["name"] for c in calls] == ["read", "write"]
+    assert calls[0]["function"]["arguments"] == "{\"p\": \"x\"}"
+    assert calls[1]["function"]["arguments"] == "{}"
+
+
+def test_accumulator_legacy_function_call_pieces_append():
+    accum = Accumulator()
+    accum.feed({"choices": [{"delta": {"function_call": {"name": "get_weather", "arguments": "{\"ci"}}}]})
+    accum.feed({"choices": [{"delta": {"function_call": {"arguments": "ty\": \"Oslo\"}"}}}]})
+    accum.feed({"choices": [{"delta": {}, "finish_reason": "function_call"}]})
+    # A legacy client asks for message.function_call, so the call is rebuilt in
+    # that shape — not folded into tool_calls with a synthesized id.
+    assert accum.assistant_message() == {
+        "role": "assistant",
+        "content": "",
+        "function_call": {"name": "get_weather", "arguments": "{\"city\": \"Oslo\"}"},
+    }
+    assert accum.collected_tool_calls() == []
+
+
+def test_accumulator_tool_call_continuation_without_index_appends():
+    # An engine that omits the index on a continuation delta must not start a
+    # second call: the piece belongs to the call being written.
+    accum = Accumulator()
+    accum.feed({"choices": [{"delta": {"tool_calls": [
+        {"index": 0, "id": "c1", "type": "function",
+         "function": {"name": "get_weather", "arguments": "{\"ci"}}]}}]})
+    accum.feed({"choices": [{"delta": {"tool_calls": [
+        {"function": {"arguments": "ty\": \"Oslo\"}"}}]}}]})
+    calls = accum.collected_tool_calls()
+    assert len(calls) == 1
+    assert calls[0]["function"]["arguments"] == "{\"city\": \"Oslo\"}"
+
+
+def test_accumulator_empty_counts_tool_calls():
+    # A segment that produced only a tool call is not empty: its partial turn
+    # must be replayed on a resume.
+    accum = Accumulator()
+    assert accum.empty()
+    accum.feed({"choices": [{"delta": {"tool_calls": [
+        {"index": 0, "id": "c1", "type": "function",
+         "function": {"name": "get_weather", "arguments": "{}"}}]}}]})
+    assert not accum.empty()
+
+
+def test_accumulator_without_tool_calls_has_no_tool_calls_key():
+    accum = Accumulator()
+    accum.feed({"choices": [{"delta": {"content": "hi"}}]})
+    assert "tool_calls" not in accum.assistant_message()
 
 
 def test_role_only():
