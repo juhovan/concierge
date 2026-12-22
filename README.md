@@ -105,6 +105,10 @@ excludes `config.yml` so it can never bake into the image.
 | `backends[].resume` | Re-send after preemption; requires `strata_cancel` |
 | `backends[].preempt` | Defaults to `cancel == strata_cancel`; set `false` to keep running jobs untouched |
 | `backends[].pause_bg_during_chat` | Default `true`: while a job runs, hold *new* submissions at strictly worse priorities (see "The priority pause") |
+| `backends[].bg_wait_base_seconds` | Base wait for a long-prompt lowest-priority request beside foreground work (default 30 seconds) |
+| `backends[].bg_short_wait_seconds` | Wait for a short-prompt lowest-priority request (default 0, meaning immediately when a slot is free) |
+| `backends[].short_prompt_chars` | Prompt text length at or below which a request is short (default 256 characters) |
+| `backends[].short_max_tokens` | Requested output length at or below which a request is short (default 256 tokens) |
 | `backends[].completions` | Serve legacy `/v1/completions` for this backend |
 | `backends[].connect_timeout` / `read_timeout` / `heartbeat_seconds` | Per-backend overrides (defaults 10, 1800, 10; global defaults also accepted at top level) |
 ## Priorities
@@ -144,9 +148,11 @@ While a job waits for a slot, a streaming client receives an SSE comment
 Default `true`, per backend. While a job occupies a slot, the scheduler holds
 every **new submission at a strictly worse level** than the best running
 (non-resumed) job: while a p=2 runs, nothing from p=3..5 is admitted; the
-moment no job above a level runs, that level's queue drains again. There is
-no polling involved — admission rides the scheduler's condition variable, so
-the first queued job starts as part of the release of the last running one.
+moment no job above a level runs, that level's queue drains again. The one
+exception is the dynamic lowest-priority admission policy below. There is no
+polling involved — admission rides the scheduler's condition variable and its
+threshold wake-up, so the first eligible queued job starts as part of a release
+or when its wait threshold is reached.
 
 **Why:** an interactive request on a multi-slot engine is latency-bound, not
 throughput-bound. Two worse-level segments sharing the engine with a better
@@ -175,7 +181,47 @@ work is still admitted as soon as nothing better runs. Single-slot
 preemptable backends (abyss) keep using cancellation, exactly as before.
 
 Set `pause_bg_during_chat: false` per backend to let worse-priority work
-fill any free slot beside a better one.
+fill any free slot beside a better one. This remains an explicit opt-out from
+the dynamic policy below.
+
+### Dynamic background admission (`bg_wait_base_seconds`)
+
+With the default pause enabled, new requests at the lowest exposed priority
+(the p5 lane when all levels are exposed) can use a free slot beside
+foreground work after a deterministic wait. Priorities 1–4, waiting foreground
+queues, and resumed segments retain their existing ordering and behavior;
+there is no p1 preemption or slowdown introduced by this policy. Running
+resumed foreground segments count toward foreground occupancy as well.
+
+The decision uses only observable scheduler state: backend `limit`, the number
+of running foreground jobs, running background jobs, the p5 queue head's wait,
+and its prompt class. A free slot is always required. At most one new background
+request runs beside foreground work; if every slot is occupied, nothing is
+admitted until a slot is released. If no foreground work is running, ordinary
+FIFO admission fills available slots.
+
+For a long prompt, with `f >= 1` foreground jobs running, the wait threshold is
+
+$$T(f) = \text{bg_wait_base_seconds} \times 2^{f-1}.$$
+
+With the default base of 30 seconds this gives 30 seconds at one foreground
+job, 60 at two, and 120 at three. The formula works for any backend limit; the
+free-slot check means a full backend never admits p5. A short prompt uses
+`bg_short_wait_seconds` instead (zero by default), so it can be admitted
+immediately when capacity is available. Prompts are classified without a
+tokenizer dependency by counting text characters in chat message content (or
+the legacy `prompt`), and also considering `max_tokens` /
+`max_completion_tokens`: either a prompt of at most `short_prompt_chars`
+(default 256) or a requested output of at most `short_max_tokens` (default 256)
+is short. The p5 queue remains FIFO; a later short request cannot overtake an
+earlier long request. The scheduler wakes at the head's threshold, so admission
+does not depend on a polling interval. If foreground load leaves capacity, the
+finite threshold guarantees eventual admission rather than starvation.
+
+All four knobs are per-backend YAML settings and have the defaults above.
+`bg_wait_base_seconds: 0` makes long prompts immediate as well; setting
+`pause_bg_during_chat: false` bypasses the wait threshold but retains the
+free-slot and one-background-beside-foreground limits.
 
 ## Named keys (`api_keys`)
 
