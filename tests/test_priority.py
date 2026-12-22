@@ -159,12 +159,10 @@ def test_waiting_higher_priority_takes_the_freed_slot_first(rig):
 
 
 def test_p1_preempts_every_running_worse_level(rig):
-    """Both slots busy (p=5 and p=4, started, cancel-capable): a waiting p=1
-    cancels both — the two-lane "cancel all bg for a chat" generalized — and
-    each trigger counts once. p=5 waiting never preempts anything."""
+    """With reserve capacity available, p1 preempts every worse running level."""
     async def scenario():
         r = rig()
-        await r.start(limit=2, pause_bg_during_chat=False)  # strata cancel on
+        await r.start(limit=3, pause_bg_during_chat=False)  # strata cancel on
         try:
             victim5 = asyncio.create_task(
                 r.client.post("/v1/chat/completions",
@@ -182,7 +180,8 @@ def test_p1_preempts_every_running_worse_level(rig):
             while len(scheduler.snapshot()["running"]) != 2:
                 await asyncio.sleep(0.01)
 
-            # A waiting p=5 cannot evict anything.
+            # A waiting p=5 cannot evict anything and cannot take another
+            # lower-priority place beside p4.
             waiter5 = asyncio.create_task(
                 r.client.post("/v1/chat/completions", json=chat_body(),
                               headers=auth(CHAT_KEY, **{"X-Priority": "5"}), timeout=20))
@@ -191,10 +190,15 @@ def test_p1_preempts_every_running_worse_level(rig):
             stats = await (await r.client.get("/stats", headers=auth(CHAT_KEY))).json()
             assert stats["requests"]["preemptions"] == 0
 
-            # The waiting p=1 cancels every running worse level — the two
-            # jobs the fake has (job-1 = the p=5, job-2 = the p=4) — and the
-            # flag is transient (victims leave `running` when they requeue to
-            # resume), so the durable proof is the cancel calls and counters.
+            # Fill the third slot with p1 first. The challenger then finds a
+            # full backend and cancels every running worse level (job-1 = p5,
+            # job-2 = p4), rather than merely taking the reserve slot.
+            initial = asyncio.create_task(
+                r.client.post("/v1/chat/completions",
+                              json=chat_body(stream=True, x_test_mode="stall"),
+                              headers=auth(CHAT_KEY, **{"X-Priority": "1"}), timeout=20))
+            while len(scheduler.snapshot()["running"]) != 3:
+                await asyncio.sleep(0.01)
             challenger = asyncio.create_task(
                 r.client.post("/v1/chat/completions", json=chat_body(),
                               headers=auth(CHAT_KEY, **{"X-Priority": "1"}), timeout=20))
@@ -205,7 +209,7 @@ def test_p1_preempts_every_running_worse_level(rig):
             assert stats["requests"]["preemptions"] == 2  # one per victim, not per wake
 
             r.fake.gate.set()
-            for task in (victim5, victim4, waiter5, challenger):
+            for task in (victim5, victim4, waiter5, initial, challenger):
                 assert (await asyncio.wait_for(task, 20)).status == 200
             stats = await (await r.client.get("/stats", headers=auth(CHAT_KEY))).json()
             assert stats["requests"]["resumptions"] == 2

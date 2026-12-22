@@ -1082,7 +1082,7 @@ def test_client_disconnect_midstream_finishes_as_abandoned(rig):
     run(scenario())
 
 
-TWO_SLOT = dict(limit=2, cancel="none", resume=False, preempt=False)
+THREE_SLOTS = dict(limit=3, cancel="none", resume=False, preempt=False)
 
 
 async def stats_backends_of(r) -> dict:
@@ -1108,7 +1108,7 @@ def test_background_submissions_wait_while_a_chat_holds_a_two_slot_backend(rig):
     """pause_bg_during_chat on (the default): a free slot does not mean a bg slot."""
     async def scenario():
         r = rig()
-        await r.start(**TWO_SLOT)
+        await r.start(**THREE_SLOTS)
         try:
             chat_task = stall_chat_task(r)
             await asyncio.wait_for(r.fake.produced.wait(), 5)
@@ -1150,7 +1150,7 @@ def test_background_submissions_wait_while_a_chat_holds_a_two_slot_backend(rig):
 def test_short_background_runs_beside_running_chat_by_default(rig):
     async def scenario():
         r = rig()
-        await r.start(**TWO_SLOT)
+        await r.start(**THREE_SLOTS)
         try:
             chat_task = stall_chat_task(r)
             await asyncio.wait_for(r.fake.produced.wait(), 5)
@@ -1168,18 +1168,17 @@ def test_short_background_runs_beside_running_chat_by_default(rig):
 
 
 def test_pause_bg_during_chat_false_runs_background_alongside_the_chat(rig):
-    """The same two-slot setup with the flag off: no admission wait."""
+    """The flag off bypasses the wait; p5 jobs run sequentially beside the chat."""
     async def scenario():
         r = rig()
-        await r.start(pause_bg_during_chat=False, **TWO_SLOT)
+        await r.start(pause_bg_during_chat=False, **THREE_SLOTS)
         try:
             chat_task = stall_chat_task(r)
             await asyncio.wait_for(r.fake.produced.wait(), 5)
             first, second = bg_task(r), bg_task(r)
 
-            # Both finish while the chat still holds its slot: two slots in use.
-            # Response headers prove admission; the scheduler cap itself is
-            # covered deterministically in test_scheduler.py.
+            # Each p5 may use the single lower-priority place in turn while
+            # p1 remains running; they need not run concurrently with each other.
             assert (await asyncio.wait_for(first, 15)).status == 200
             assert (await asyncio.wait_for(second, 15)).status == 200
             running = r.router.app["schedulers"]["abyss"].snapshot()["running"]
@@ -1188,10 +1187,10 @@ def test_pause_bg_during_chat_false_runs_background_alongside_the_chat(rig):
 
             stats = await stats_backends_of(r)
             assert stats["pause_bg_during_chat"] is False
-            assert stats["bg_paused"] is False  # a chat runs, and nothing is held off
+            assert stats["bg_paused"] is False
             assert stats["queues"] == {"resume": 0}
             assert stats["by_priority"] == {
-                "1": {"in_flight": 1, "queued": 0},  # the stalled chat still runs
+                "1": {"in_flight": 1, "queued": 0},
                 **{str(level): {"in_flight": 0, "queued": 0} for level in (2, 3, 4, 5)}}
 
             r.fake.gate.set()
@@ -1209,7 +1208,7 @@ def test_a_queued_background_job_starts_on_the_release_that_frees_the_chat(rig):
         # A long heartbeat so no timer of ours can be blamed for the wake:
         # `_loop` parks on `_cond.wait()`, so an admission that lands
         # immediately can only come from the release notification.
-        await r.start(heartbeat_seconds=60.0, **TWO_SLOT)
+        await r.start(heartbeat_seconds=60.0, **THREE_SLOTS)
         try:
             chat_task = stall_chat_task(r)
             await asyncio.wait_for(r.fake.produced.wait(), 5)

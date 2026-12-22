@@ -159,6 +159,8 @@ class Config:
 
 def _number(raw: dict, key: str, default: float, minimum: float = 0) -> float:
     value = raw.get(key, default)
+    if isinstance(value, bool):
+        raise ConfigError(f"{key} must be a number, got {value!r}")
     try:
         value = float(value)
     except (TypeError, ValueError) as exc:

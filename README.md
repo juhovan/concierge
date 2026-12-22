@@ -100,7 +100,7 @@ excludes `config.yml` so it can never bake into the image.
 | `backends[].base_url` | API root including `/v1`; `/models`, `/chat/completions`, `/completions`, `/strata/cancel` are appended |
 | `backends[].api_key` | Sent upstream as `Authorization: Bearer …`; omit for a key-less engine |
 | `backends[].host_header` | `Host` header sent upstream instead of the URL host (engines behind DNS-rebinding protection) |
-| `backends[].limit` | Concurrent upstream requests admitted to this backend, **shared across all priorities** |
+| `backends[].limit` | Concurrent upstream requests admitted to this backend, **shared across all priorities**. p1 may use all slots; other priorities leave one slot free when `limit > 1` |
 | `backends[].cancel` | `strata_cancel` enables `POST /v1/strata/cancel`; `none` is queue-only |
 | `backends[].resume` | Re-send after preemption; requires `strata_cancel` |
 | `backends[].preempt` | Defaults to `cancel == strata_cancel`; set `false` to keep running jobs untouched |
@@ -147,12 +147,11 @@ While a job waits for a slot, a streaming client receives an SSE comment
 
 Default `true`, per backend. While a job occupies a slot, the scheduler holds
 every **new submission at a strictly worse level** than the best running
-(non-resumed) job: while a p=2 runs, nothing from p=3..5 is admitted; the
-moment no job above a level runs, that level's queue drains again. The one
-exception is the dynamic lowest-priority admission policy below. There is no
-polling involved — admission rides the scheduler's condition variable and its
-threshold wake-up, so the first eligible queued job starts as part of a release
-or when its wait threshold is reached.
+(non-resumed) job, subject to the general admission rules below. The dynamic
+lowest-priority policy can additionally admit p5 after its wait threshold.
+There is no polling involved — admission rides the scheduler's condition
+variable and its threshold wake-up, so the first eligible queued job starts as
+part of a release or when its wait threshold is reached.
 
 **Why:** an interactive request on a multi-slot engine is latency-bound, not
 throughput-bound. Two worse-level segments sharing the engine with a better
@@ -166,12 +165,11 @@ What is deliberately **not** paused:
   them needs an engine cancel endpoint (that is `preempt` + `strata_cancel`,
   below), and a job in flight already holds its slot — pausing it would win
   the better job nothing it has not already paid for.
-- **The resume queue keeps being admitted.** A resumed segment finishes
-  output the client has already seen part of, so it is not a new submission;
-  parking it would hold a partial answer for the whole length of the better
-  job that took the slot. This is the decision to revisit if the tradeoff
-  ever changes — it lives in `BackendScheduler._pick()` next to the gate,
-  and flipping it means gating `_resume` there too.
+- **The resume queue retains priority, not unrestricted admission.** A resumed
+  segment finishes output the client has already seen part of, so it keeps its
+  queue position, but the reserve and one-lower-priority rules apply to it too.
+  In particular, resumed p5 work cannot exceed the single lower-priority place
+  beside a better-priority running job.
 
 Ordering is otherwise strict by level, and the best running level is never
 delayed by the pause — the gate only holds *worse* levels, never equal or
@@ -180,25 +178,43 @@ the flag is a no-op — a running job already fills the only slot — and worse
 work is still admitted as soon as nothing better runs. Single-slot
 preemptable backends (abyss) keep using cancellation, exactly as before.
 
-Set `pause_bg_during_chat: false` per backend to let worse-priority work
-fill any free slot beside a better one. This remains an explicit opt-out from
-the dynamic policy below.
+Set `pause_bg_during_chat: false` per backend to bypass the p5 wait threshold.
+The reserve and one-lower-priority rules still constrain every admission.
 
 ### Dynamic background admission (`bg_wait_base_seconds`)
 
 With the default pause enabled, new requests at the lowest exposed priority
-(the p5 lane when all levels are exposed) can use a free slot beside
-foreground work after a deterministic wait. Priorities 1–4, waiting foreground
-queues, and resumed segments retain their existing ordering and behavior;
-there is no p1 preemption or slowdown introduced by this policy. Running
-resumed foreground segments count toward foreground occupancy as well.
+(the p5 lane when all levels are exposed) can use capacity beside foreground
+work after a deterministic wait. Priorities 1–4 and resumed segments retain
+their queue ordering; p1 retains unrestricted use of all slots. Running resumed
+foreground segments count toward foreground occupancy as well.
 
-The decision uses only observable scheduler state: backend `limit`, the number
-of running foreground jobs, running background jobs, the p5 queue head's wait,
-and its prompt class. A free slot is always required. At most one new background
-request runs beside foreground work; if every slot is occupied, nothing is
-admitted until a slot is released. If no foreground work is running, ordinary
-FIFO admission fills available slots.
+The general admission rule is:
+
+$$R(L) = \begin{cases}0 & L = 1\\1 & L > 1\end{cases}$$
+
+For a candidate at priority $p > 1$, let $N$ be total running jobs and $b$ the
+best (lowest-numbered) running priority. Admission requires
+$N < L - R(L)$. If $b < p$, it additionally requires fewer than one running job
+below $b$—that is, no such job may already be running. These rules apply to
+new and resumed jobs at every non-p1 priority, including pre-existing p5 work.
+For example, with four slots, p2–p5 may occupy at most three slots in total;
+with one slot there is no reserve.
+
+| Backend `limit` | Reserve | Non-p1 occupancy cap | p1 occupancy cap |
+|---:|---:|---:|---:|
+| 1 | 0 | 1 | 1 |
+| 2 | 1 | 1 | 2 |
+| 4 | 1 | 3 | 4 |
+
+A non-p1 candidate is admitted only while current total running occupancy is
+below its cap; p1 may fill all `limit` slots.
+
+The p5-specific policy is an additional constraint. It uses backend `limit`,
+running foreground/background counts, the p5 queue head's wait, and its prompt
+class. A free slot and the general rules above are still required. At most one
+lower-priority job runs beside a better-priority job; if no better-priority job
+runs, ordinary FIFO admission can fill the non-reserved slots.
 
 For a long prompt, with `f >= 1` foreground jobs running, the wait threshold is
 
@@ -206,11 +222,12 @@ $$T(f) = \text{bg_wait_base_seconds} \times 2^{f-1}.$$
 
 With the default base of 30 seconds this gives 30 seconds at one foreground
 job, 60 at two, and 120 at three. The formula works for any backend limit; the
-free-slot check means a full backend never admits p5. A short prompt uses
-`bg_short_wait_seconds` instead (zero by default), so it can be admitted
-immediately when capacity is available. Prompts are classified without a
-tokenizer dependency by counting text characters in chat message content (or
-the legacy `prompt`), and also considering `max_tokens` /
+general capacity and one-lower rules mean a full or reserve-full backend never
+admits p5. A short prompt uses `bg_short_wait_seconds` instead (zero by
+default), so it can be admitted immediately when capacity is available. Prompts
+are classified without a tokenizer dependency by counting text characters in
+chat message content (or the legacy string/array `prompt`), and also considering
+`max_tokens` /
 `max_completion_tokens`: either a prompt of at most `short_prompt_chars`
 (default 256) or a requested output of at most `short_max_tokens` (default 256)
 is short. The p5 queue remains FIFO; a later short request cannot overtake an
@@ -221,7 +238,8 @@ finite threshold guarantees eventual admission rather than starvation.
 All four knobs are per-backend YAML settings and have the defaults above.
 `bg_wait_base_seconds: 0` makes long prompts immediate as well; setting
 `pause_bg_during_chat: false` bypasses the wait threshold but retains the
-free-slot and one-background-beside-foreground limits.
+reserve and one-lower-priority limits. No new reserve on/off knob is needed:
+the reserve is always on when `limit > 1`.
 
 ## Named keys (`api_keys`)
 
