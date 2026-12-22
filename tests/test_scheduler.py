@@ -13,8 +13,9 @@ def job(lane: str, backend, resuming: bool = False, priority: int | None = None)
     # chat = 1, bg = 5.
     if priority is None:
         priority = 1 if lane == "chat" else 5
-    item = Job(lane=lane, backend=backend, body={}, model="m", upstream_model="m",
-               session_header=None, priority=priority)
+    item = Job(lane=lane, backend=backend,
+               body={} if priority != 5 else {"messages": [{"content": "x" * 1000}]},
+               model="m", upstream_model="m", session_header=None, priority=priority)
     item.resuming = resuming
     return item
 
@@ -413,11 +414,17 @@ def test_pause_disabled_admits_background_beside_a_chat():
             await asyncio.wait_for(chat.admit.wait(), 1)
             bg = job("bg", backend)
             bg_task = asyncio.create_task(scheduler.submit(bg))
-            await asyncio.wait_for(bg.admit.wait(), 1)  # the old behaviour
+            await asyncio.wait_for(bg.admit.wait(), 1)  # no wait threshold
             assert scheduler.snapshot()["bg_paused"] is False
+            second = job("bg", backend)
+            second_task = asyncio.create_task(scheduler.submit(second))
+            await asyncio.sleep(0.02)
+            assert not second.admit.is_set()  # one background beside foreground
             await scheduler.release(bg)
+            await asyncio.wait_for(second.admit.wait(), 1)
+            await scheduler.release(second)
             await scheduler.release(chat)
-            await asyncio.gather(chat_task, bg_task)
+            await asyncio.gather(chat_task, bg_task, second_task)
         finally:
             await scheduler.stop()
 

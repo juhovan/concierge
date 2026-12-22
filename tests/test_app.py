@@ -1112,7 +1112,8 @@ def test_background_submissions_wait_while_a_chat_holds_a_two_slot_backend(rig):
         try:
             chat_task = stall_chat_task(r)
             await asyncio.wait_for(r.fake.produced.wait(), 5)
-            first, second = bg_task(r), bg_task(r)
+            first, second = bg_task(r, messages=[{"role": "user", "content": "x" * 1000}]), \
+                bg_task(r, messages=[{"role": "user", "content": "x" * 1000}])
 
             loop = asyncio.get_running_loop()
             deadline = loop.time() + 5
@@ -1146,8 +1147,28 @@ def test_background_submissions_wait_while_a_chat_holds_a_two_slot_backend(rig):
     run(scenario())
 
 
+def test_short_background_runs_beside_running_chat_by_default(rig):
+    async def scenario():
+        r = rig()
+        await r.start(**TWO_SLOT)
+        try:
+            chat_task = stall_chat_task(r)
+            await asyncio.wait_for(r.fake.produced.wait(), 5)
+            background = bg_task(r, messages=[{"role": "user", "content": "short"}])
+            assert (await asyncio.wait_for(background, 5)).status == 200
+            running = r.router.app["schedulers"]["abyss"].snapshot()["running"]
+            assert [job["priority"] for job in running] == [1]
+            assert len(r.fake.requests) == 2
+            r.fake.gate.set()
+            assert (await asyncio.wait_for(chat_task, 15)).status == 200
+        finally:
+            await r.close()
+
+    run(scenario())
+
+
 def test_pause_bg_during_chat_false_runs_background_alongside_the_chat(rig):
-    """The same two-slot setup with the flag off: the old behaviour."""
+    """The same two-slot setup with the flag off: no admission wait."""
     async def scenario():
         r = rig()
         await r.start(pause_bg_during_chat=False, **TWO_SLOT)
@@ -1157,8 +1178,8 @@ def test_pause_bg_during_chat_false_runs_background_alongside_the_chat(rig):
             first, second = bg_task(r), bg_task(r)
 
             # Both finish while the chat still holds its slot: two slots in use.
-            # (A streaming client's `post` returns at the prepared headers, so the
-            # task state proves nothing — the scheduler snapshot does.)
+            # Response headers prove admission; the scheduler cap itself is
+            # covered deterministically in test_scheduler.py.
             assert (await asyncio.wait_for(first, 15)).status == 200
             assert (await asyncio.wait_for(second, 15)).status == 200
             running = r.router.app["schedulers"]["abyss"].snapshot()["running"]
@@ -1192,7 +1213,7 @@ def test_a_queued_background_job_starts_on_the_release_that_frees_the_chat(rig):
         try:
             chat_task = stall_chat_task(r)
             await asyncio.wait_for(r.fake.produced.wait(), 5)
-            job = bg_task(r)
+            job = bg_task(r, messages=[{"role": "user", "content": "x" * 1000}])
             scheduler = r.router.app["schedulers"]["abyss"]
             while scheduler.snapshot()["by_priority"]["5"]["queued"] != 1:
                 await asyncio.sleep(0.01)
@@ -1219,7 +1240,7 @@ def test_single_slot_backend_serialises_a_new_background_job_behind_the_chat(rig
         try:
             chat_task = stall_chat_task(r)
             await asyncio.wait_for(r.fake.produced.wait(), 5)
-            job = bg_task(r)
+            job = bg_task(r, messages=[{"role": "user", "content": "x" * 1000}])
             scheduler = r.router.app["schedulers"]["abyss"]
             while scheduler.snapshot()["by_priority"]["5"]["queued"] != 1:
                 await asyncio.sleep(0.01)
