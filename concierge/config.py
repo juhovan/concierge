@@ -31,6 +31,14 @@ BG_IDENTITY_PRIORITY = MAX_PRIORITY
 # behind the router.
 DEFAULT_MAX_REQUEST_BODY_MB = 16
 
+# Dynamic admission of new work at the lowest exposed priority. The unit is
+# seconds; these defaults implement the owner's 4-slot sketch (30s with one
+# foreground job running, 60s with two, 120s with three).
+DEFAULT_BG_WAIT_BASE_SECONDS = 30.0
+DEFAULT_BG_SHORT_WAIT_SECONDS = 0.0
+DEFAULT_SHORT_PROMPT_CHARS = 256
+DEFAULT_SHORT_MAX_TOKENS = 256
+
 # The effort names clients (OMP) accept in a reasoning ladder: `minimal` is
 # deliberately absent — OMP's ladder filter drops unknown names, so accepting
 # it here would be a silent no-op downstream. "none" is not a level: it is
@@ -58,6 +66,10 @@ class Backend:
     preempt: bool
     pause_bg_during_chat: bool
     heartbeat_seconds: float
+    bg_wait_base_seconds: float = DEFAULT_BG_WAIT_BASE_SECONDS
+    bg_short_wait_seconds: float = DEFAULT_BG_SHORT_WAIT_SECONDS
+    short_prompt_chars: int = DEFAULT_SHORT_PROMPT_CHARS
+    short_max_tokens: int = DEFAULT_SHORT_MAX_TOKENS
 
     @property
     def can_cancel(self) -> bool:
@@ -215,6 +227,14 @@ def _backend(raw: dict, defaults: dict) -> Backend:
         preempt=bool(raw.get("preempt", cancel == CANCEL_STRATA and resume)),
         pause_bg_during_chat=_flag(raw, "pause_bg_during_chat", True),
         heartbeat_seconds=_number(raw, "heartbeat_seconds", defaults["heartbeat_seconds"], 1),
+        bg_wait_base_seconds=_number(raw, "bg_wait_base_seconds",
+                                     defaults["bg_wait_base_seconds"], 0),
+        bg_short_wait_seconds=_number(raw, "bg_short_wait_seconds",
+                                      defaults["bg_short_wait_seconds"], 0),
+        short_prompt_chars=_positive_int(raw, "short_prompt_chars",
+                                         defaults["short_prompt_chars"]),
+        short_max_tokens=_positive_int(raw, "short_max_tokens",
+                                       defaults["short_max_tokens"]),
     )
 
 
@@ -462,6 +482,14 @@ def parse_config(raw: dict) -> Config:
         "connect_timeout": _number(raw, "connect_timeout", 10),
         "read_timeout": _number(raw, "read_timeout", 1800),
         "heartbeat_seconds": _number(raw, "heartbeat_seconds", 10),
+        "bg_wait_base_seconds": _number(raw, "bg_wait_base_seconds",
+                                        DEFAULT_BG_WAIT_BASE_SECONDS, 0),
+        "bg_short_wait_seconds": _number(raw, "bg_short_wait_seconds",
+                                         DEFAULT_BG_SHORT_WAIT_SECONDS, 0),
+        "short_prompt_chars": _positive_int(raw, "short_prompt_chars",
+                                            DEFAULT_SHORT_PROMPT_CHARS),
+        "short_max_tokens": _positive_int(raw, "short_max_tokens",
+                                          DEFAULT_SHORT_MAX_TOKENS),
     }
     backends = {}
     for item in raw.get("backends") or []:
