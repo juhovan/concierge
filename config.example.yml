@@ -96,15 +96,28 @@ backends:
     base_url: http://abyss:8082/v1   # /models, /chat/completions, /completions,
                                      # /strata/cancel are appended
     limit: 1                         # concurrent upstream requests
+    # Dynamic admission for new requests at the lowest exposed priority
+    # (p5 when all levels are exposed). A free slot is still required and at
+    # most one p5 job may run beside foreground work. Long-prompt wait:
+    # bg_wait_base_seconds * 2 ** (foreground_running - 1); short prompts use
+    # bg_short_wait_seconds. A full backend never admits p5.
+    # A zero short-prompt threshold admits immediately when a slot is free.
+    bg_wait_base_seconds: 30
+    bg_short_wait_seconds: 0
+    short_prompt_chars: 256          # classify by prompt text length
+    short_max_tokens: 256            # small requested output also counts as short
     cancel: strata_cancel            # none | strata_cancel
     resume: true                     # re-send after preemption (needs strata_cancel)
     preempt: true                    # false keeps running jobs untouched
-    pause_bg_during_chat: true       # while a better-priority job runs on
-                                     # this backend, NEW worse-priority
-                                     # submissions wait instead of taking a
-                                     # free slot (jobs already running and
-                                     # resumed segments keep going); a no-op
-                                     # at limit: 1, where the slot is full
+    pause_bg_during_chat: true       # priorities 1..4 and resumes keep this
+                                     # gate; the dynamic policy applies only
+                                     # to new lowest-priority submissions
+                                     # while a better-priority job runs. New
+                                     # submissions at strictly worse levels
+                                     # otherwise wait for a free slot; jobs
+                                     # already running and resumed segments
+                                     # keep going. false bypasses the wait,
+                                     # not the free-slot/one-background limits.
     completions: false               # serve legacy /v1/completions for this backend
     # api_key: null                  # sent upstream as Authorization: Bearer …
     # connect_timeout: 10
@@ -115,3 +128,4 @@ backends:
     host_header: vllm.24-7.fi        # key-less Strata answers only known Host names
     limit: 2
     cancel: none
+    # The same per-backend admission defaults apply when these keys are omitted.

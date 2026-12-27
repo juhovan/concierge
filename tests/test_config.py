@@ -39,6 +39,10 @@ def test_defaults_and_derivations():
     assert config.port == 8080
     assert abyss.pause_bg_during_chat is True
     assert vllm.pause_bg_during_chat is True
+    assert abyss.bg_wait_base_seconds == 30
+    assert abyss.bg_short_wait_seconds == 0
+    assert abyss.short_prompt_chars == 256
+    assert abyss.short_max_tokens == 256
 
 
 def test_max_request_body_mb_defaults_and_parses():
@@ -231,6 +235,14 @@ def test_explicit_default_backend():
     ({"max_request_body_mb": "big"}, "max_request_body_mb must be an integer"),
     ({"max_request_body_mb": 1.5}, "max_request_body_mb must be an integer"),
     ({"max_request_body_mb": True}, "max_request_body_mb must be an integer"),
+    ({"backends": [{"name": "x", "base_url": "http://x/v1",
+                    "bg_wait_base_seconds": -1}]}, "bg_wait_base_seconds must be >= 0"),
+    ({"backends": [{"name": "x", "base_url": "http://x/v1",
+                    "bg_short_wait_seconds": -1}]}, "bg_short_wait_seconds must be >= 0"),
+    ({"backends": [{"name": "x", "base_url": "http://x/v1",
+                    "short_prompt_chars": 0}]}, "short_prompt_chars must be >= 1"),
+    ({"backends": [{"name": "x", "base_url": "http://x/v1",
+                    "short_max_tokens": True}]}, "short_max_tokens must be an integer"),
     ({"port": 70000}, "port out of range"),
 ])
 
@@ -312,6 +324,10 @@ def test_per_backend_overrides():
         "heartbeat_seconds": 5, "api_key": "upstream-key",
         "host_header": "vllm.24-7.fi",
         "pause_bg_during_chat": False,
+        "bg_wait_base_seconds": 45,
+        "bg_short_wait_seconds": 2,
+        "short_prompt_chars": 128,
+        "short_max_tokens": 64,
     }]))
     backend = config.backends["abyss"]
     assert backend.limit == 3
@@ -319,6 +335,10 @@ def test_per_backend_overrides():
     assert backend.resume is False
     assert backend.preempt is False
     assert backend.pause_bg_during_chat is False
+    assert backend.bg_wait_base_seconds == 45
+    assert backend.bg_short_wait_seconds == 2
+    assert backend.short_prompt_chars == 128
+    assert backend.short_max_tokens == 64
     assert backend.completions is True
     assert backend.connect_timeout == 2
     assert backend.read_timeout == 60
