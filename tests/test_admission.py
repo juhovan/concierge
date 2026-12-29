@@ -4,8 +4,9 @@ import asyncio
 
 from conftest import make_backend, run
 
-from concierge.admission import (background_wait_threshold, prompt_char_count,
-                                 prompt_length_class, should_admit_background)
+from concierge.admission import (background_wait_threshold, can_admit_priority,
+                                 prompt_char_count, prompt_length_class,
+                                 should_admit_background)
 from concierge.scheduler import BackendScheduler, Job
 
 
@@ -84,6 +85,9 @@ def test_prompt_classification_handles_chat_completion_and_multimodal_bodies():
                                      {"type": "image_url", "image_url": {"url": "x"*100}}]},
     ]}) == 5
     assert prompt_char_count({"prompt": "hello"}) == 5
+    assert prompt_char_count({"prompt": [{"type": "text", "text": "hello"},
+                                         {"type": "text", "text": " world"}]}) == 11
+    assert prompt_length_class({"prompt": ["x" * 300]}) == "long"
     assert prompt_length_class({"messages": [{"content": "x"*300}], "max_tokens": 20}) == "short"
     assert prompt_length_class({"messages": [{"content": "x"*300}],
                                 "max_completion_tokens": 300}) == "long"
@@ -99,6 +103,28 @@ def test_pure_function_is_deterministic_for_custom_thresholds():
     assert first is second is True
 
 
+def test_priority_headroom_and_lower_priority_matrix():
+    for slots in (1, 2, 4, 8):
+        reserve = int(slots > 1)
+        for running_count in range(slots + 1):
+            running = [2] * running_count
+            expected = (running_count < slots if slots == 1
+                        else running_count < slots - reserve)
+            assert can_admit_priority(total_slots=slots, priority=3,
+                                      running_priorities=running) is expected
+            assert can_admit_priority(total_slots=slots, priority=1,
+                                      running_priorities=running) is (running_count < slots)
+
+    # The best running priority determines which jobs count as lower priority.
+    assert can_admit_priority(total_slots=4, priority=4, running_priorities=[1]) is True
+    assert can_admit_priority(total_slots=4, priority=4, running_priorities=[1, 4]) is False
+    assert can_admit_priority(total_slots=4, priority=4, running_priorities=[2, 3]) is False
+    assert can_admit_priority(total_slots=4, priority=2, running_priorities=[2, 4]) is True
+    assert can_admit_priority(total_slots=4, priority=4, running_priorities=[4, 5]) is True
+    # Resumed jobs have no special status in this pure occupancy calculation.
+    assert can_admit_priority(total_slots=4, priority=5, running_priorities=[1, 5]) is False
+
+
 def make_job(backend, body=None):
     return Job(lane="bg", backend=backend, body=body or {"messages": [{"content": "x"*1000}]},
                model="m", upstream_model="m", session_header=None, priority=5)
@@ -106,7 +132,7 @@ def make_job(backend, body=None):
 
 def test_scheduler_admits_only_at_threshold_and_keeps_fifo():
     async def scenario():
-        backend = make_backend("http://x/v1", limit=2, bg_short_wait_seconds=1,
+        backend = make_backend("http://x/v1", limit=3, bg_short_wait_seconds=1,
                                bg_wait_base_seconds=0.1)
         scheduler = BackendScheduler(backend)
         await scheduler.start()
@@ -136,7 +162,7 @@ def test_scheduler_admits_only_at_threshold_and_keeps_fifo():
 
 def test_scheduler_short_prompt_is_immediate_and_background_is_capped():
     async def scenario():
-        backend = make_backend("http://x/v1", limit=2, bg_short_wait_seconds=0)
+        backend = make_backend("http://x/v1", limit=3, bg_short_wait_seconds=0)
         scheduler = BackendScheduler(backend)
         await scheduler.start()
         try:

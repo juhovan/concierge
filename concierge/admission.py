@@ -1,4 +1,4 @@
-"""Pure admission decisions for new lowest-priority (background) requests.
+"""Pure admission decisions for requests and lowest-priority background work.
 
 The scheduler supplies observable state; this module deliberately does no
 I/O and does not inspect the running jobs itself. Prompt length is a small,
@@ -8,22 +8,44 @@ the requested output cap.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
+
 from .config import (DEFAULT_BG_SHORT_WAIT_SECONDS, DEFAULT_BG_WAIT_BASE_SECONDS,
                      DEFAULT_SHORT_MAX_TOKENS, DEFAULT_SHORT_PROMPT_CHARS)
+
+
+def can_admit_priority(*, total_slots: int, priority: int,
+                       running_priorities: Iterable[int]) -> bool:
+    """Whether a job may take a slot under the general priority policy.
+
+    Every admission below p1 leaves one slot unused when the backend has more
+    than one slot. If a better-priority job is running, no more than one
+    running job may be below that best running priority. p1 retains the ordinary
+    in-flight limit and ignores both restrictions.
+    """
+    running = tuple(running_priorities)
+    if len(running) >= total_slots:
+        return False
+    if priority == 1:
+        return True
+    reserve = int(total_slots > 1)
+    if len(running) >= total_slots - reserve:
+        return False
+    best_running = min(running, default=priority)
+    if best_running < priority:
+        return sum(running_priority > best_running
+                   for running_priority in running) < 1
+    return True
 
 
 def _text_chars(value: object) -> int:
     """Count text in a chat content value, including multimodal content lists."""
     if isinstance(value, str):
         return len(value)
+    if isinstance(value, dict):
+        return _text_chars(value.get("text", value.get("content", "")))
     if isinstance(value, list):
-        total = 0
-        for part in value:
-            if isinstance(part, dict):
-                total += _text_chars(part.get("text", part.get("content", "")))
-            else:
-                total += _text_chars(part)
-        return total
+        return sum(_text_chars(part) for part in value)
     return 0
 
 
@@ -31,13 +53,15 @@ def prompt_char_count(body: dict) -> int:
     """Return the prompt's text size without requiring a tokenizer.
 
     Chat requests use message content; the legacy completions shape uses its
-    string ``prompt``. Non-text multimodal parts contribute no characters.
+    string or array ``prompt``. Non-text multimodal parts contribute no chars.
     """
     messages = body.get("messages")
     if isinstance(messages, list):
         return sum(_text_chars(message.get("content", ""))
                    for message in messages if isinstance(message, dict))
     prompt = body.get("prompt")
+    if isinstance(prompt, list):
+        return sum(_text_chars(part) for part in prompt)
     return len(prompt) if isinstance(prompt, str) else 0
 
 
@@ -71,8 +95,8 @@ def background_wait_threshold(foreground_running: int, *, short: bool = False,
 
     With no foreground work there is no wait. Otherwise the long-prompt
     threshold doubles for each additional foreground job: 30, 60, 120, ...
-    seconds with the default base. The caller separately requires a free
-    slot, so occupancies at or above capacity can never admit background work.
+    seconds with the default base. The caller separately applies the general
+    capacity, reserve, and priority rules.
     """
     if foreground_running <= 0:
         return 0.0
@@ -88,12 +112,11 @@ def should_admit_background(*, total_slots: int, foreground_running: int,
                             short_wait_seconds: float = DEFAULT_BG_SHORT_WAIT_SECONDS,
                             short_prompt_chars: int = DEFAULT_SHORT_PROMPT_CHARS,
                             short_max_tokens: int = DEFAULT_SHORT_MAX_TOKENS) -> bool:
-    """Whether one background request may take a currently free slot.
+    """Whether the p5 wait threshold permits one background admission.
 
-    This is the complete decision function: capacity, foreground/background
-    occupancy, wait time and prompt class are its only inputs. At most one
-    new background request may coexist with foreground work; with no
-    foreground work, ordinary FIFO slot filling is preserved.
+    General priority capacity is checked separately by ``can_admit_priority``.
+    This function retains the p5-specific occupancy, prompt-class and wait
+    policy from the original dynamic background admission change.
     """
     if foreground_running + background_running >= total_slots:
         return False

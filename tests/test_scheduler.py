@@ -66,11 +66,11 @@ def test_strict_priority_admission_between_levels():
     pause_bg_during_chat off so the gate cannot stand in for the ordering:
     this tests the queue order itself, at a free-slot backend too."""
     async def scenario():
-        backend = make_backend("http://x/v1", limit=2, pause_bg_during_chat=False)
+        backend = make_backend("http://x/v1", limit=3, pause_bg_during_chat=False)
         scheduler = BackendScheduler(backend)
         await scheduler.start()
         try:
-            blocker = job("chat", backend)  # p1, takes one of two slots
+            blocker = job("chat", backend)  # p1, takes one of three slots
             blocker_task = asyncio.create_task(scheduler.submit(blocker))
             await asyncio.wait_for(blocker.admit.wait(), 1)
             p3a = job("bg", backend, priority=3)
@@ -134,8 +134,8 @@ def test_priority_1_preempts_5_but_5_never_preempts_1():
             p5 = job("bg", backend)
             p1 = job("chat", backend)
             p5_task = asyncio.create_task(scheduler.submit(p5))
-            p1_task = asyncio.create_task(scheduler.submit(p1))
             await asyncio.wait_for(p5.admit.wait(), 1)
+            p1_task = asyncio.create_task(scheduler.submit(p1))
             await asyncio.wait_for(p1.admit.wait(), 1)
             p5.started = True
             p1.started = True
@@ -167,7 +167,7 @@ def test_priority_1_preempts_5_but_5_never_preempts_1():
 
 def test_resumed_jobs_are_admitted_before_queued_background():
     async def scenario():
-        backend = make_backend("http://x/v1")
+        backend = make_backend("http://x/v1", limit=3)
         scheduler = BackendScheduler(backend)
         await scheduler.start()
         try:
@@ -308,6 +308,41 @@ def test_top_priority_job_is_never_preemptable():
     run(scenario())
 
 
+def test_waiting_foreground_queue_keeps_priority_over_p5():
+    async def scenario():
+        backend = make_backend("http://x/v1", limit=4, bg_short_wait_seconds=0)
+        scheduler = BackendScheduler(backend)
+        await scheduler.start()
+        try:
+            foreground = job("chat", backend, priority=1)
+            foreground_task = asyncio.create_task(scheduler.submit(foreground))
+            await asyncio.wait_for(foreground.admit.wait(), 1)
+            background = job("bg", backend, priority=5)
+            background_task = asyncio.create_task(scheduler.submit(background))
+            await asyncio.sleep(0.02)
+            # The short p5 would otherwise be immediately eligible, but a
+            # waiting p2 must retain its strict-priority place.
+            waiting = job("bg", backend, priority=2)
+            waiting_task = asyncio.create_task(scheduler.submit(waiting))
+            await asyncio.sleep(0.03)
+            assert not background.admit.is_set()
+            assert not waiting.admit.is_set()  # pause gate holds p2 while p1 runs
+            assert list(scheduler._q[5]) == [background]
+            assert list(scheduler._q[2]) == [waiting]
+
+            await scheduler.release(foreground)
+            await asyncio.wait_for(waiting.admit.wait(), 1)
+            assert not background.admit.is_set()
+            await scheduler.release(waiting)
+            await asyncio.wait_for(background.admit.wait(), 1)
+            await scheduler.release(background)
+            await asyncio.gather(foreground_task, background_task, waiting_task)
+        finally:
+            await scheduler.stop()
+
+    run(scenario())
+
+
 def test_new_background_jobs_wait_while_a_chat_runs():
     """`pause_bg_during_chat` (on by default) on a multi-slot engine."""
     async def scenario():
@@ -337,9 +372,9 @@ def test_new_background_jobs_wait_while_a_chat_runs():
 
 
 def test_the_pause_holds_new_bg_but_not_a_resumed_segment():
-    """The named decision: a resume finishes work that already started."""
+    """A resume retains priority, but still obeys the new reserve and one-lower rules."""
     async def scenario():
-        backend = make_backend("http://x/v1", limit=2)
+        backend = make_backend("http://x/v1", limit=3)
         scheduler = BackendScheduler(backend)
         await scheduler.start()
         try:
@@ -352,15 +387,18 @@ def test_the_pause_holds_new_bg_but_not_a_resumed_segment():
             resume_task = asyncio.create_task(scheduler.submit(resumed))
             await asyncio.sleep(0.02)
 
-            # The free second slot goes to the resumed segment, never to the new bg job.
+            # p1 + one resumed p5 leaves the reserve slot unused; another p5 waits.
             await asyncio.wait_for(resumed.admit.wait(), 1)
             assert not new_bg.admit.is_set()
             assert list(scheduler._q[5]) == [new_bg]
+            assert [item.priority for item in scheduler._running] == [1, 5]
 
-            await scheduler.release(resumed)
             await scheduler.release(chat)
+            # With p1 gone, the queued new p5 may join the resumed p5.
             await asyncio.wait_for(new_bg.admit.wait(), 1)
-            await scheduler.release(new_bg)
+            assert len(scheduler._running) == 2
+            for item in list(scheduler._running):
+                await scheduler.release(item)
             await asyncio.gather(chat_task, bg_task, resume_task)
         finally:
             await scheduler.stop()
@@ -405,7 +443,7 @@ def test_pause_generalizes_to_running_middle_priority():
 
 def test_pause_disabled_admits_background_beside_a_chat():
     async def scenario():
-        backend = make_backend("http://x/v1", limit=2, pause_bg_during_chat=False)
+        backend = make_backend("http://x/v1", limit=3, pause_bg_during_chat=False)
         scheduler = BackendScheduler(backend)
         await scheduler.start()
         try:
@@ -463,7 +501,7 @@ def test_single_slot_backend_never_deadlocks_on_the_pause():
 
 def test_limit_is_shared_across_priorities():
     async def scenario():
-        backend = make_backend("http://x/v1", limit=2, pause_bg_during_chat=False)
+        backend = make_backend("http://x/v1", limit=3, pause_bg_during_chat=False)
         scheduler = BackendScheduler(backend)
         await scheduler.start()
         try:
@@ -472,7 +510,7 @@ def test_limit_is_shared_across_priorities():
             await asyncio.wait_for(jobs[0].admit.wait(), 1)
             await asyncio.wait_for(jobs[1].admit.wait(), 1)
             await asyncio.sleep(0.05)
-            assert len(scheduler._running) == 2  # the limit, not one per level
+            assert len(scheduler._running) == 2  # p1 + p2; the reserve is intact
             snap = scheduler.snapshot()
             assert snap["by_priority"] == {
                 "1": {"in_flight": 1, "queued": 0},
@@ -481,7 +519,10 @@ def test_limit_is_shared_across_priorities():
                 "4": {"in_flight": 0, "queued": 1},
                 "5": {"in_flight": 0, "queued": 1},
             }
-            for item in scheduler._running:
+            # p3 is below the running p2 while p1 also runs: the one-lower
+            # rule blocks it until one of those better jobs releases.
+            assert not jobs[2].admit.is_set()
+            for item in list(scheduler._running):
                 await scheduler.release(item)
             for item in jobs[2:]:
                 await asyncio.wait_for(item.admit.wait(), 1)
@@ -491,6 +532,157 @@ def test_limit_is_shared_across_priorities():
             await scheduler.stop()
 
     run(scenario())
+
+
+def test_p1_can_fill_all_slots_but_lower_priorities_leave_one_free():
+    async def scenario():
+        backend = make_backend("http://x/v1", limit=4, pause_bg_during_chat=False)
+        scheduler = BackendScheduler(backend)
+        await scheduler.start()
+        try:
+            foreground = [job("chat", backend, priority=1) for _ in range(4)]
+            # Equal-priority lower jobs may share the three non-reserved slots;
+            # mixed lower priorities are constrained by the best running job.
+            lower = [job("bg", backend, priority=2) for _ in range(4)]
+            tasks = [asyncio.create_task(scheduler.submit(item))
+                     for item in foreground + lower]
+            await asyncio.sleep(0.05)
+            assert [item.priority for item in scheduler._running] == [1, 1, 1, 1]
+            assert all(not item.admit.is_set() for item in lower)
+            for item in foreground:
+                await scheduler.release(item)
+            # Three lower-priority jobs fill the three non-reserved slots.
+            for item in lower[:3]:
+                await asyncio.wait_for(item.admit.wait(), 1)
+            await asyncio.sleep(0.02)
+            assert not lower[3].admit.is_set()
+            assert len(scheduler._running) == 3
+            for item in list(scheduler._running):
+                await scheduler.release(item)
+            await asyncio.wait_for(lower[3].admit.wait(), 1)
+            await scheduler.release(lower[3])
+            await asyncio.gather(*tasks)
+        finally:
+            await scheduler.stop()
+
+    run(scenario())
+
+
+def test_one_lower_priority_job_beside_foreground_includes_resumes():
+    async def scenario():
+        backend = make_backend("http://x/v1", limit=4, pause_bg_during_chat=False)
+        scheduler = BackendScheduler(backend)
+        await scheduler.start()
+        try:
+            foreground = job("chat", backend, priority=1)
+            first = job("bg", backend, priority=5)
+            resumed = job("bg", backend, priority=5, resuming=True)
+            second = job("bg", backend, priority=5)
+            foreground_task = asyncio.create_task(scheduler.submit(foreground))
+            await asyncio.wait_for(foreground.admit.wait(), 1)
+            first_task = asyncio.create_task(scheduler.submit(first))
+            await asyncio.wait_for(first.admit.wait(), 1)
+            resumed_task = asyncio.create_task(scheduler.submit(resumed))
+            second_task = asyncio.create_task(scheduler.submit(second))
+            await asyncio.sleep(0.03)
+            # p1 + the pre-existing p5 already consume the one lower-priority
+            # place. Neither the resumed segment nor a new p5 may join them.
+            assert not resumed.admit.is_set()
+            assert not second.admit.is_set()
+            assert [item.priority for item in scheduler._running] == [1, 5]
+
+            # Releasing the pre-existing p5 lets exactly one replacement run
+            # beside p1; the other p5 remains blocked.
+            await scheduler.release(first)
+            await asyncio.wait_for(resumed.admit.wait(), 1)
+            await asyncio.sleep(0.02)
+            assert not second.admit.is_set()
+            assert [item.priority for item in scheduler._running] == [1, 5]
+            await scheduler.release(resumed)
+            await asyncio.wait_for(second.admit.wait(), 1)
+            await scheduler.release(second)
+            await asyncio.gather(foreground_task, first_task, resumed_task, second_task)
+        finally:
+            await scheduler.stop()
+
+    run(scenario())
+
+
+def test_limit_four_reserve_blocks_low_priority_but_allows_p1():
+    backend = make_backend("http://x/v1", limit=4, pause_bg_during_chat=False)
+    scheduler = BackendScheduler(backend)
+    scheduler._running = [job("bg", backend, priority=5) for _ in range(3)]
+    low = job("bg", backend, priority=5)
+    middle = job("bg", backend, priority=3)
+    scheduler._q[5].append(low)
+    scheduler._q[3].append(middle)
+
+    # Both the middle-priority and lowest-priority candidates see three
+    # running jobs: one of four slots must remain available for p1.
+    assert scheduler._pick() is None
+    scheduler._q[3].clear()
+    assert scheduler._pick() is None
+    assert not scheduler._can_admit(low)
+    assert not scheduler._can_admit(middle)
+
+    # p1 ignores the reserve and can take the fourth slot.
+    foreground = job("chat", backend, priority=1)
+    scheduler._q[1].append(foreground)
+    assert scheduler._pick() is foreground
+    assert scheduler._can_admit(foreground)
+
+
+def test_limit_one_admission_is_not_blocked_by_reserve():
+    backend = make_backend("http://x/v1", limit=1, pause_bg_during_chat=False)
+    scheduler = BackendScheduler(backend)
+    background = job("bg", backend, priority=5)
+    scheduler._q[5].append(background)
+    assert scheduler._pick() is background
+
+
+def test_delayed_p5_still_cannot_consume_reserved_slot():
+    backend = make_backend("http://x/v1", limit=4, bg_wait_base_seconds=0.01,
+                           bg_short_wait_seconds=100)
+    scheduler = BackendScheduler(backend)
+    scheduler._running = [job("chat", backend, priority=1) for _ in range(3)]
+    background = job("bg", backend, priority=5)
+    background.queued_at = 0.0
+    scheduler._q[5].append(background)
+
+    # The long-prompt wait has elapsed, but three running jobs already fill
+    # all non-reserved capacity.
+    assert scheduler._background_due(background, 1.0)
+    assert scheduler._pick_background(1.0) is None
+    assert list(scheduler._q[5]) == [background]
+
+
+def test_resumed_p5_cannot_consume_reserved_slot():
+    backend = make_backend("http://x/v1", limit=4, pause_bg_during_chat=False)
+    scheduler = BackendScheduler(backend)
+    scheduler._running = [job("bg", backend, priority=5) for _ in range(3)]
+    resumed = job("bg", backend, priority=5, resuming=True)
+    scheduler._resume.append(resumed)
+
+    assert scheduler._pick() is None
+    assert list(scheduler._resume) == [resumed]
+
+
+def test_preemption_is_skipped_when_reserve_would_still_block():
+    backend = make_backend("http://x/v1", limit=4, pause_bg_during_chat=False)
+    scheduler = BackendScheduler(backend)
+    running = [job("bg", backend, priority=2) for _ in range(3)]
+    running.append(job("bg", backend, priority=5))
+    for item in running:
+        item.started = True
+    scheduler._running = running
+    candidate = job("bg", backend, priority=2)
+    scheduler._q[2].append(candidate)
+
+    # Removing only the p5 victim would leave three p2 jobs running. At limit
+    # four, non-p1 admission still needs one slot below that occupancy.
+    scheduler._preempt_lower_priority()
+    assert scheduler.preemptions == 0
+    assert not running[-1].preempt.is_set()
 
 
 def test_unexposed_levels_snap_to_the_nearest_exposed_one():
