@@ -9,6 +9,7 @@ import aiohttp
 
 from conftest import BG_KEY, CHAT_KEY, Rig, run
 
+from concierge.app import _discovery_metadata
 from concierge.config import parse_config
 
 MESSAGES = [{"role": "user", "content": "hi"}]
@@ -429,6 +430,111 @@ def test_models_lists_raw_id_and_its_alias_exactly_once(rig):
             assert ids.count("abyss/fake-model") == 1
             assert ids.count("architect") == 1
             assert len(ids) == len(set(ids))
+        finally:
+            await r.close()
+
+    run(scenario())
+
+
+def test_discovery_metadata_filters_secrets_and_preserves_operational_metadata():
+    model = _discovery_metadata({
+        "id": "m",
+        "config": {"hidden": 1},
+        "apiKey": "SECRET",
+        "accessToken": "SECRET2",
+        "clientSecret": "SECRET3",
+        "pricing": {"prompt": 1, "completion": 2, "api_key": "SECRET"},
+        "basalt": {"gpus": 2, "gpu_ids": [0, 1], "kv": "nvfp4"},
+        "future": {"visible": True, "config": {"hidden": 2}},
+    })
+    assert model["pricing"] == {"prompt": 1, "completion": 2}
+    assert model["metadata"] == {
+        "basalt": {"gpus": 2, "gpu_ids": [0, 1], "kv": "nvfp4"},
+        "future": {"visible": True},
+    }
+
+
+def test_discovery_metadata_filters_compound_credentials_and_nested_lists():
+    model = _discovery_metadata({
+        "id": "m",
+        "apikey": "SECRET",
+        "APIKey": "SECRET2",
+        "accesstoken": "SECRET3",
+        "clientsecret": "SECRET4",
+        "privatekey": "SECRET5",
+        "authorizationHeader": "SECRET6",
+        "X-Authorization": "SECRET7",
+        "passwordHash": "SECRET8",
+        "credentialHeader": "SECRET9",
+        "secretName": "SECRET10",
+        "keyName": "SECRET11",
+        "passwordhash": "SECRET12",
+        "authorizationheader": "SECRET13",
+        "credentialheader": "SECRET14",
+        "privatekeyid": "SECRET15",
+        "clientsecretvalue": "SECRET16",
+        "mypassword": "SECRET17",
+        "xauthorization": "SECRET18",
+        "authorizationcode": "SECRET19",
+        "authkey": "SECRET20",
+        "signingkey": "SECRET21",
+        "encryptionkey": "SECRET22",
+        "masterkey": "SECRET23",
+        "sessionkey": "SECRET24",
+        "sharedkey": "SECRET25",
+        "monkey": "harmless",
+        "keyboard": "harmless",
+        "architecture": {"input_modalities": [{"api_key": "SECRET"}, "text"]},
+        "reasoning": {"supported_efforts": [{"clientSecret": "SECRET"}, "high"]},
+    })
+    assert model["input_modalities"] == ["text"]
+    assert model["supported_reasoning_levels"] == ["high"]
+    assert model["metadata"] == {"monkey": "harmless", "keyboard": "harmless"}
+
+
+def test_discovery_metadata_null_context_uses_meta_fallback():
+    model = _discovery_metadata({"id": "m", "max_model_len": None,
+                                 "meta": {"n_ctx": 4096, "config": {"hidden": 1}}})
+    assert model["max_model_len"] == 4096
+    assert "metadata" not in model
+
+
+def test_discovery_normalizes_capabilities_and_aliases_inherit_them(rig):
+    async def scenario():
+        r = rig()
+        r.fake.basalt_discovery = True
+        parsed = parse_config(raw_yaml(
+            aliases={"thinker": {"target": "abyss/fake-model"},
+                     "plain": {"target": "abyss/fake-model", "reasoning": False,
+                               "input_modalities": ["text"]}},
+        ))
+        await r.start(config_overrides={"aliases": parsed.aliases,
+                                        "alias_context": parsed.alias_context,
+                                        "alias_reasoning": parsed.alias_reasoning})
+        try:
+            response = await r.client.get("/v1/models", headers=r.headers())
+            by_id = {m["id"]: m for m in (await response.json())["data"]}
+            raw = by_id["abyss/fake-model"]
+            assert raw["input_modalities"] == ["text", "image", "video"]
+            assert raw["reasoning"] is True
+            assert raw["supported_reasoning_levels"] == ["none", "max", "high", "low"]
+            assert raw["default_reasoning_level"] == "high"
+            assert raw["max_model_len"] == 1048576
+            assert raw["metadata"]["future_capability"] == {"enabled": True}
+            assert raw["metadata"]["status"] == {"value": "loaded"}
+            assert raw["metadata"]["source"] == "preset"
+            assert "basalt" not in raw and "api_key" not in raw
+            assert "architecture" not in raw and "reasoning" not in raw["metadata"]
+            assert "nested_token" not in raw["metadata"]["future_capability"]
+            inherited = by_id["thinker"]
+            assert inherited["input_modalities"] == raw["input_modalities"]
+            assert inherited["supported_reasoning_levels"] == raw["supported_reasoning_levels"]
+            assert inherited["max_model_len"] == raw["max_model_len"]
+            overridden = by_id["plain"]
+            assert overridden["reasoning"] is False
+            assert overridden["input_modalities"] == ["text"]
+            assert "supported_reasoning_levels" not in overridden
+            assert "default_reasoning_level" not in overridden
         finally:
             await r.close()
 

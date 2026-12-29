@@ -47,6 +47,7 @@ class FakeUpstream:
         self.produced = asyncio.Event()
         self.gate = asyncio.Event()
         self.models_hits = 0
+        self.basalt_discovery = False
         self._next = 0
 
     def app(self) -> web.Application:
@@ -61,12 +62,26 @@ class FakeUpstream:
 
     async def _models(self, request: web.Request) -> web.Response:
         self.models_hits += 1
-        return web.json_response({"object": "list", "data": [
+        rows = [
             {"id": "fake-model", "created": 1, "object": "model",
              "max_model_len": 270336},
             # No max_model_len here: the pass-through is optional.
             {"id": "other-model", "created": 2, "object": "model"},
-        ]})
+        ]
+        if self.models_hits == 1 and self.basalt_discovery:
+            rows = [{
+                "id": "fake-model", "created": 1, "object": "model",
+                "context_length": 1048576,
+                "architecture": {"input_modalities": ["text", "image", "video"]},
+                "reasoning": {"supported_efforts": ["max", "high", "low", "none"],
+                              "default_effort": "high"},
+                "basalt": {"gpus": 2, "gpu_ids": [0, 1], "kv": "nvfp4"},
+                "future_capability": {"enabled": True, "nested_token": "must-not-leak"},
+                "api_key": "must-not-leak",
+                "status": {"value": "loaded"},
+                "source": "preset",
+            }]
+        return web.json_response({"object": "list", "data": rows})
 
     async def _cancel(self, request: web.Request) -> web.Response:
         body = await request.json()
