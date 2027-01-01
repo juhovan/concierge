@@ -71,7 +71,7 @@ models_cache_seconds: 60
 #     # reasoning_required: false # reasoning is mandatory, effort is not
 #     # input_modalities: [text, image]
 #     # pricing: {input: 0.000003, output: 0.000015}  # USD/token; emitted as prompt/completion
-#     # max_tokens: 4096           # output cap advertised in /v1/models
+#     # max_tokens: 4096           # output cap, advertised in /v1/models and enforced
 #
 # The context window rides along as `context` (emitted as `max_model_len`):
 #
@@ -108,6 +108,7 @@ backends:
     preempt: true                    # false keeps running jobs untouched
     pause_bg_during_chat: true       # false turns that wait off
     completions: false               # serve legacy /v1/completions for this backend
+    # max_output_tokens: 65536       # stop runaway answers (default: no limit)
     # request_usage: true            # ask for token usage on streams whose client did
                                      # not. For engines that send none unasked (vLLM);
                                      # Abyss and Basalt send it anyway

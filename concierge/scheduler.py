@@ -72,6 +72,7 @@ class Job:
         self.error: tuple[int, object] | None = None
         # Whether the client's connection is gone; the handler sets it.
         self.disconnected: Callable[[], bool] = lambda: False
+        self.output_limit: int | None = None  # see Config.output_limit
         self.hide_usage = False  # concierge, not the client, asked for stream usage
         # Per-request session-stats counters: how many times this request was
         # preempted mid-answer and resumed after it (segment counts; the
