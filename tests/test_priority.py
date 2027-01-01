@@ -4,11 +4,10 @@ named API keys and the no-leak rule — the level model end to end over HTTP."""
 from __future__ import annotations
 
 import asyncio
-import json
 
 import pytest
 
-from conftest import CHAT_KEY, Rig, make_backend, make_config, run
+from conftest import CHAT_KEY, make_backend, make_config, run
 
 from concierge.config import ApiKey
 
@@ -378,7 +377,7 @@ def test_origin_labels_cannot_forge_a_line():
     """Capture flattens every control character (a newline in a label would
     split a log line or the one-line-per-entry page rows), and the renderer
     keeps its own escape discipline for whatever it is handed."""
-    from concierge.app import _client_label
+    from concierge.auth import _client_label
     from concierge.landing import render_index
     from concierge.scheduler import BackendScheduler
 
@@ -423,7 +422,7 @@ def test_ua_bucket_map_is_bounded(rig):
     """A flood of distinct User-Agents cannot grow the rollup without limit:
     past MAX_UA_BUCKETS the oldest buckets make room, and /stats keeps
     answering."""
-    from concierge.app import MAX_UA_BUCKETS
+    from concierge.stats import MAX_UA_BUCKETS
 
     async def scenario():
         r = rig()

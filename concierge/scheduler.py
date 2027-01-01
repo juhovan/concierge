@@ -74,7 +74,7 @@ class Job:
         # global `preemptions` counter stays scheduler-trigger based).
         self.preempt_count = 0
         self.resume_count = 0
-        # Timing/tokens for the session stats (app.py), filled as the request
+        # Timing/tokens for the session stats, filled as the request
         # progresses. Wall clock (time.monotonic), seconds.
         self.submitted_at: float = 0.0  # accepted by the handler
         self.queued_at: float = 0.0     # entered the queue, before the current submit
@@ -149,7 +149,7 @@ class Job:
     def priority_floor(self) -> int:
         """The best exposed level of the scheduler this job was submitted to
         (1 before submit). A job below it is preemptible — the axis resume
-        registration keys on (see app._run_segment)."""
+        registration keys on (see upstream._run_segment)."""
         return self.scheduler.floor if self.scheduler is not None else 1
 
 

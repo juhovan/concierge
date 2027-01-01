@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 from aiohttp import web
 
-from concierge.app import _limit_output
+from concierge.upstream import _limit_output
 from concierge.config import ConfigError, parse_config
 from conftest import run
 

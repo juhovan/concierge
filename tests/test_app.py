@@ -7,9 +7,9 @@ import json
 import shlex
 import aiohttp
 
-from conftest import CHAT_KEY, Rig, run
+from conftest import CHAT_KEY, run
 
-from concierge.app import _discovery_metadata
+from concierge.discovery import _discovery_metadata
 from concierge.config import parse_config
 
 MESSAGES = [{"role": "user", "content": "hi"}]

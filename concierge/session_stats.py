@@ -118,7 +118,7 @@ class SessionStats:
         (`tokens_per_s`, rounded `wait_s`/`run_s`/`wall_s`/
         `resume_wait_s`) are added to the copy; the stored entries stay raw
         sums so nothing double-counts across snapshots. Live in-flight/queued
-        are merged in by the caller (app._global_by_session), which owns the
+        are merged in by the caller (stats.global_by_session), which owns the
         scheduler snapshots."""
         self._sweep()
         result: dict[str, dict] = {}
