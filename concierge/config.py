@@ -71,7 +71,7 @@ class Backend:
     bg_short_wait_seconds: float = DEFAULT_BG_SHORT_WAIT_SECONDS
     short_prompt_chars: int = DEFAULT_SHORT_PROMPT_CHARS
     short_max_tokens: int = DEFAULT_SHORT_MAX_TOKENS
-    # Ask for token usage on streams whose client did not (see app._run_segment).
+    # Ask for token usage on streams whose client did not (see upstream._run_segment).
     request_usage: bool = False
     # Most output tokens one request may ask for; None is no limit.
     max_output_tokens: int | None = None

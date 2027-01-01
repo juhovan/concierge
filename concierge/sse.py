@@ -28,7 +28,7 @@ class Accumulator:
         # Streamed tool-call pieces, merged by index (the way a non-streaming
         # reply carries them): index -> {"id", "type", "name", "arguments"},
         # the last two as lists of pieces. Without this a non-streaming client
-        # (whose reply is rebuilt in `_final_json`) would get the content but
+        # (whose reply is rebuilt in `final_json`) would get the content but
         # lose every tool call the model made.
         self._calls: dict[int, dict] = {}
         # The legacy `function_call` deltas, kept separately: a legacy client

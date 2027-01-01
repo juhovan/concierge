@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import asyncio
 
-from conftest import CHAT_KEY, Rig, run
+from conftest import CHAT_KEY, run
 
 from concierge.session_stats import (MAX_FLOWS_PER_SESSION, MAX_SESSIONS,
                                      SESSION_TTL_S, SessionStats)
@@ -16,7 +16,7 @@ MESSAGES = [{"role": "user", "content": "hi"}]
 
 # The per-session shape: metric sums plus the derived display fields; the
 # session row additionally carries the live in-flight/queued and the nested
-# flows map (app._global_by_session merges the live counts in).
+# flows map (stats.global_by_session merges the live counts in).
 FLOW_METRIC_KEYS = {
     "accepted", "ok", "failed", "abandoned", "preempted", "resumed",
     "prompt_tokens", "completion_tokens", "total_tokens",
@@ -119,7 +119,7 @@ def test_label_sanitizer_collapses_control_characters():
     """The capture-time rule every display label rides: whitespace and
     control characters (CR/LF would forge log lines) collapse to single
     spaces, the result truncates at the limit."""
-    from concierge.app import _client_label
+    from concierge.auth import _client_label
     assert _client_label("a\x00b\x1bc\td\nue\r\ve\x7ff", 120) == "a b c d ue e f"
     assert _client_label("x" * 200, 120) == "x" * 120
     assert _client_label(None, 120) == ""
