@@ -1,4 +1,4 @@
-"""Pure admission decisions for requests and lowest-priority background work.
+"""Pure admission decisions.
 
 The scheduler supplies observable state; this module deliberately does no
 I/O and does not inspect the running jobs itself. Prompt length is a small,
@@ -88,45 +88,19 @@ def prompt_length_class(body: dict, *, short_prompt_chars: int = DEFAULT_SHORT_P
     return "long"
 
 
-def background_wait_threshold(foreground_running: int, *, short: bool = False,
-                              wait_base_seconds: float = DEFAULT_BG_WAIT_BASE_SECONDS,
-                              short_wait_seconds: float = DEFAULT_BG_SHORT_WAIT_SECONDS) -> float:
-    """Seconds a background head must wait for the current foreground load.
+def hold_seconds(better_running: int, *, short: bool = False,
+                 wait_base_seconds: float = DEFAULT_BG_WAIT_BASE_SECONDS,
+                 short_wait_seconds: float = DEFAULT_BG_SHORT_WAIT_SECONDS) -> float:
+    """How long a new request waits beside `better_running` jobs of a better
+    priority before it may take a free slot.
 
-    With no foreground work there is no wait. Otherwise the long-prompt
-    threshold doubles for each additional foreground job: 30, 60, 120, ...
-    seconds with the default base. The caller separately applies the general
-    capacity, reserve, and priority rules.
+    Nothing without such jobs. Otherwise a long prompt waits twice as long for
+    each additional job: 30, 60, 120, ... seconds with the default base. The
+    count, and with it the wait, never grows with a better priority. Capacity
+    is checked separately by ``can_admit_priority``.
     """
-    if foreground_running <= 0:
+    if better_running <= 0:
         return 0.0
     if short:
         return short_wait_seconds
-    return wait_base_seconds * (2 ** max(0, foreground_running - 1))
-
-
-def should_admit_background(*, total_slots: int, foreground_running: int,
-                            background_running: int, wait_seconds: float,
-                            prompt_chars: int, max_tokens: int | None = None,
-                            wait_base_seconds: float = DEFAULT_BG_WAIT_BASE_SECONDS,
-                            short_wait_seconds: float = DEFAULT_BG_SHORT_WAIT_SECONDS,
-                            short_prompt_chars: int = DEFAULT_SHORT_PROMPT_CHARS,
-                            short_max_tokens: int = DEFAULT_SHORT_MAX_TOKENS) -> bool:
-    """Whether the p5 wait threshold permits one background admission.
-
-    General priority capacity is checked separately by ``can_admit_priority``.
-    This function retains the p5-specific occupancy, prompt-class and wait
-    policy from the original dynamic background admission change.
-    """
-    if foreground_running + background_running >= total_slots:
-        return False
-    if foreground_running > 0 and background_running >= 1:
-        return False
-    if isinstance(max_tokens, bool):
-        max_tokens = None
-    short = (prompt_chars <= short_prompt_chars
-             or (max_tokens is not None and max_tokens <= short_max_tokens))
-    threshold = background_wait_threshold(
-        foreground_running, short=short, wait_base_seconds=wait_base_seconds,
-        short_wait_seconds=short_wait_seconds)
-    return wait_seconds >= threshold
+    return wait_base_seconds * (2 ** (better_running - 1))

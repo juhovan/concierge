@@ -104,9 +104,9 @@ excludes `config.yml` so it can never bake into the image.
 | `backends[].cancel` | `strata_cancel` enables `POST /v1/strata/cancel`; `none` is queue-only |
 | `backends[].resume` | Re-send after preemption; requires `strata_cancel` |
 | `backends[].preempt` | Defaults to `cancel == strata_cancel`; set `false` to keep running jobs untouched |
-| `backends[].pause_bg_during_chat` | Default `true`: while a job runs, hold *new* submissions at strictly worse priorities (see "The priority pause") |
-| `backends[].bg_wait_base_seconds` | Base wait for a long-prompt lowest-priority request beside foreground work (default 30 seconds) |
-| `backends[].bg_short_wait_seconds` | Wait for a short-prompt lowest-priority request (default 0, meaning immediately when a slot is free) |
+| `backends[].pause_bg_during_chat` | Default `true`: a new job waits a while before it joins a running job of a better priority ([the hold](docs/scheduling.md#the-hold-pause_bg_during_chat)) |
+| `backends[].bg_wait_base_seconds` | How long a long prompt is held beside one job of a better priority (default 30 seconds); doubles for each further one |
+| `backends[].bg_short_wait_seconds` | The same for a short request (default 0) |
 | `backends[].short_prompt_chars` | Prompt text length at or below which a request is short (default 256 characters) |
 | `backends[].short_max_tokens` | Requested output length at or below which a request is short (default 256 tokens) |
 | `backends[].completions` | Serve legacy `/v1/completions` for this backend |
@@ -127,121 +127,19 @@ first match:
 3. **The key's default** — a named key's configured `priority`, else the
    implicit shared identity's default.
 
-Per backend there is an in-flight `limit` (shared across levels) and one
-queue per exposed level. Admission is **strictly by level**: a queued p=1
-never waits behind any worse work, a queued p=2 never behind p=3..5. The
-resumed queue sits directly below the top level — a resumed segment
-continues an answer the client has already seen part of, so it is not a new
-submission (order: p1, resumed, p2 … p5). While every slot runs worse
-work and a not-held better-priority job waits, the scheduler preempts
-**every** running strictly-worse job on a cancel-capable backend.
+Each backend runs at most `limit` requests at a time and has one queue per
+level, served strictly by level. In short:
 
-**Preemptibility is what makes resume registration happen**: any job below
-the best exposed level sends `strata_resume: true` upstream on a `resume`
-backend, so preempted work is always spliced back, not dropped — whatever
-spelling (header, path, key default) carried its level. The old two-lane
-path spelling maps to levels 1 and 5 and is deprecated.
+- Level 1 may use every slot; the others leave one free and run at most one job
+  beside a better one.
+- A new job waits a while (30 seconds by default) before it joins a running job
+  of a better priority. Short requests do not wait.
+- On an engine that can cancel, a waiting job takes the slot of worse running
+  ones. Their answers continue afterwards in the same client stream.
 
-While a job waits for a slot, a streaming client receives an SSE comment
+[docs/scheduling.md](docs/scheduling.md) has the exact rules and limits. While a
+job waits for a slot, a streaming client receives an SSE comment
 (`: keep-alive`) every `heartbeat_seconds`.
-
-## The priority pause (`pause_bg_during_chat`)
-
-Default `true`, per backend. While a job occupies a slot, the scheduler holds
-every **new submission at a strictly worse level** than the best running
-(non-resumed) job, subject to the general admission rules below. The dynamic
-lowest-priority policy can additionally admit p5 after its wait threshold.
-There is no polling involved — admission rides the scheduler's condition
-variable and its threshold wake-up, so the first eligible queued job starts as
-part of a release or when its wait threshold is reached.
-
-**Why:** an interactive request on a multi-slot engine is latency-bound, not
-throughput-bound. Two worse-level segments sharing the engine with a better
-one split both the KV/batch slots and the token rate, so the request that
-could have streamed at the engine's full tok/s answers noticeably slower.
-With the gate, a p=1 job on a `limit: 2` engine gets both slots to itself.
-
-What is deliberately **not** paused:
-
-- **Jobs already generating** keep running, whatever their level. Stopping
-  them needs an engine cancel endpoint (that is `preempt` + `strata_cancel`,
-  below), and a job in flight already holds its slot — pausing it would win
-  the better job nothing it has not already paid for.
-- **The resume queue retains priority, not unrestricted admission.** A resumed
-  segment finishes output the client has already seen part of, so it keeps its
-  queue position, but the reserve and one-lower-priority rules apply to it too.
-  In particular, resumed p5 work cannot exceed the single lower-priority place
-  beside a better-priority running job.
-
-Ordering is otherwise strict by level, and the best running level is never
-delayed by the pause — the gate only holds *worse* levels, never equal or
-better, and a better queue is always picked first. On a `limit: 1` backend
-the flag is a no-op — a running job already fills the only slot — and worse
-work is still admitted as soon as nothing better runs. Single-slot
-preemptable backends (abyss) keep using cancellation, exactly as before.
-
-Set `pause_bg_during_chat: false` per backend to bypass the p5 wait threshold.
-The reserve and one-lower-priority rules still constrain every admission.
-
-### Dynamic background admission (`bg_wait_base_seconds`)
-
-With the default pause enabled, new requests at the lowest exposed priority
-(the p5 lane when all levels are exposed) can use capacity beside foreground
-work after a deterministic wait. Priorities 1–4 and resumed segments retain
-their queue ordering; p1 retains unrestricted use of all slots. Running resumed
-foreground segments count toward foreground occupancy as well.
-
-The general admission rule is:
-
-$$R(L) = \begin{cases}0 & L = 1\\1 & L > 1\end{cases}$$
-
-For a candidate at priority $p > 1$, let $N$ be total running jobs and $b$ the
-best (lowest-numbered) running priority. Admission requires
-$N < L - R(L)$. If $b < p$, it additionally requires fewer than one running job
-below $b$—that is, no such job may already be running. These rules apply to
-new and resumed jobs at every non-p1 priority, including pre-existing p5 work.
-For example, with four slots, p2–p5 may occupy at most three slots in total;
-with one slot there is no reserve.
-
-| Backend `limit` | Reserve | Non-p1 occupancy cap | p1 occupancy cap |
-|---:|---:|---:|---:|
-| 1 | 0 | 1 | 1 |
-| 2 | 1 | 1 | 2 |
-| 4 | 1 | 3 | 4 |
-
-A non-p1 candidate is admitted only while current total running occupancy is
-below its cap; p1 may fill all `limit` slots.
-
-The p5-specific policy is an additional constraint. It uses backend `limit`,
-running foreground/background counts, the p5 queue head's wait, and its prompt
-class. A free slot and the general rules above are still required. At most one
-lower-priority job runs beside a better-priority job; if no better-priority job
-runs, ordinary FIFO admission can fill the non-reserved slots.
-
-For a long prompt, with `f >= 1` foreground jobs running, the wait threshold is
-
-$$T(f) = \text{bg_wait_base_seconds} \times 2^{f-1}.$$
-
-With the default base of 30 seconds this gives 30 seconds at one foreground
-job, 60 at two, and 120 at three. The formula works for any backend limit; the
-general capacity and one-lower rules mean a full or reserve-full backend never
-admits p5. A short prompt uses `bg_short_wait_seconds` instead (zero by
-default), so it can be admitted immediately when capacity is available. Prompts
-are classified without a tokenizer dependency by counting text characters in
-chat message content (or the legacy string/array `prompt`), and also considering
-`max_tokens` /
-`max_completion_tokens`: either a prompt of at most `short_prompt_chars`
-(default 256) or a requested output of at most `short_max_tokens` (default 256)
-is short. The p5 queue remains FIFO; a later short request cannot overtake an
-earlier long request. The scheduler wakes at the head's threshold, so admission
-does not depend on a polling interval. If foreground load leaves capacity, the
-finite threshold guarantees eventual admission rather than starvation.
-
-All four knobs are per-backend YAML settings and have the defaults above.
-`bg_wait_base_seconds: 0` makes long prompts immediate as well; setting
-`pause_bg_during_chat: false` bypasses the wait threshold but retains the
-reserve and one-lower-priority limits. No new reserve on/off knob is needed:
-the reserve is always on when `limit > 1`.
 
 ## Named keys (`api_keys`)
 
@@ -257,46 +155,7 @@ the landing page.
 Without `api_keys`, the shared `chat_api_key` token guards the plain paths
 at its identity's default priority (1).
 
-## Preemption and resume
-
-The router always requests `stream: true` upstream, even for a non-streaming
-client: a non-streaming request has no cancel path. For every preemptible
-job (below the best exposed level) on a `resume` backend it also sends
-`strata_resume: true`, which makes the engine (Strata/abyss) register the
-answer with a cancelable job id.
-
-When a better-priority job needs a full slot on such a backend:
-
-1. The router `POST`s `{"id": "<jid>"}` to `/v1/strata/cancel`; the engine
-   stops at the next token.
-2. The router stops reading the upstream stream and releases the slot.
-3. The better-priority job runs.
-4. The router re-sends the **original** request with the partial assistant
-   turn appended (`content` and, when present, `reasoning_content`) and
-   `strata_resume: true`, then forwards the new deltas into the same client
-   stream. The client sees one continuous SSE response: one `id`, one
-   `finish_reason`, one `[DONE]`.
-
-**Limits — read these before trusting preemption:**
-
-- It **arms only after the victim segment's first SSE chunk**, because the
-  cancel id comes from that chunk. A better-priority request arriving during
-  a long prefill waits for the whole prefill before the slot frees.
-- It works **only on backends with `cancel: strata_cancel` support** (and
-  `resume: true`). Elsewhere worse work simply queues (`limit`), never
-  preempted.
-- A job that already emitted a **tool call** is not preempted: a partial
-  tool call cannot be replayed.
-- The engine has no assistant-prefix/continue flag: the resumed generation is
-  a **new assistant turn continuing the answer**, not a token-exact
-  continuation of the interrupted sample. The seam is exact for tokens already
-  sent (nothing duplicated or lost), but the continuation may read differently
-  from what the model would have produced uninterrupted.
-- Resume relies on the engine's conversation-slot prefix reuse. The router
-  forwards `X-Claude-Code-Session-Id` unchanged across the resume so the
-  re-sent prompt finds the same slot.
-
-### Client disconnects
+## Client disconnects
 
 - A streaming job: the upstream connection is closed, which cancels the
   engine.
