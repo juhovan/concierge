@@ -190,7 +190,7 @@ class Metrics:
             "arrived: cause is preempted, abandoned, failed or ok.", _MODEL + ("cause",))
         self.finish_reasons = counter(
             "finish_reasons", "Successful answers by finish_reason; `none` if the engine "
-            "ended the answer without one, which may mean it was cut off.", _MODEL + ("reason",))
+            "ended the answer without one.", _MODEL + ("reason",))
         self.tool_calls = counter(
             "tool_calls", "Tool calls the model made, by tool name.", _MODEL + ("tool",))
         self.upstream_errors = counter(

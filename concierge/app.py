@@ -130,6 +130,13 @@ def _priority_header(raw: str | None) -> int | None:
     return level
 
 
+def _same_token(presented: str, expected: str) -> bool:
+    """Constant-time comparison. As bytes, because compare_digest refuses
+    non-ASCII strings, and a header can hold any byte."""
+    return hmac.compare_digest(presented.encode("utf-8", "surrogateescape"),
+                               expected.encode("utf-8"))
+
+
 def _identity(config: Config, token: str) -> ApiKey | None:
     """The configured identity a bearer token matches, or None.
 
@@ -138,11 +145,11 @@ def _identity(config: Config, token: str) -> ApiKey | None:
     two-lane model as the degenerate case). Never logs or echoes the token.
     """
     for entry in config.api_keys:
-        if hmac.compare_digest(token, entry.key):
+        if _same_token(token, entry.key):
             return entry
-    if hmac.compare_digest(token, config.chat_api_key):
+    if _same_token(token, config.chat_api_key):
         return ApiKey(name="chat", key=config.chat_api_key, priority=CHAT_IDENTITY_PRIORITY)
-    if hmac.compare_digest(token, config.bg_api_key):
+    if _same_token(token, config.bg_api_key):
         return ApiKey(name="bg", key=config.bg_api_key, priority=BG_IDENTITY_PRIORITY)
     return None
 
@@ -211,7 +218,7 @@ def make_auth_middleware(config: Config):
             # lane's shared token exactly — the lane token never reaches the
             # normal paths and the chat token never reaches the lane paths.
             expected = config.bg_api_key if lane == "bg" else config.chat_api_key
-            if not hmac.compare_digest(token, expected):
+            if not _same_token(token, expected):
                 return error_response(401, "invalid api key", type_="authentication_error")
         try:
             # Only authenticated callers learn their header was malformed.
@@ -698,8 +705,8 @@ async def _run_segment(job: Job, session: ClientSession, streamer: Streamer | No
                     if job.preempt.is_set() and not job.segment_finished:
                         job.preempted = True
                         job.preempt_count += 1
-                    break
-                for event, payload in parser.feed(data):
+                        break
+                for event, payload in parser.feed(data or b"\n\n"):  # the end ends the last event
                     if job.preempt.is_set() and not job.segment_finished:
                         job.preempted = True
                         job.preempt_count += 1
@@ -707,8 +714,13 @@ async def _run_segment(job: Job, session: ClientSession, streamer: Streamer | No
                     await _handle_event(job, event, payload, streamer)
                 if job.preempted:
                     break
-                if job.segment_finished and job.saw_done:
+                if not data or (job.segment_finished and job.saw_done):
                     break
+            if not (job.preempted or job.segment_finished or job.saw_done):
+                # A crashed or restarted engine can close the stream cleanly.
+                # What arrived is not an answer, whatever it looks like.
+                await _fail(job, streamer, 502,
+                            f"upstream {backend.name} ended the answer before it was finished")
     except ClientGone:
         job.abandoned = True
     except asyncio.TimeoutError:
@@ -1192,9 +1204,10 @@ async def handle_completions(request: web.Request) -> web.Response:
     # flips on the upstream status, and to abandoned when a stream write proves
     # the client left.
     outcome = "failed_upstream"
+    response: web.StreamResponse | None = None
 
     async def forward() -> web.StreamResponse:
-        nonlocal outcome
+        nonlocal outcome, response
         upstream_body = dict(body)
         upstream_body["model"] = upstream_model
         headers = _upstream_headers(job)
@@ -1237,6 +1250,15 @@ async def handle_completions(request: web.Request) -> web.Response:
     except ClientGone:
         outcome = "abandoned_client"
         return web.Response(status=499)  # nobody is there to read it
+    except (aiohttp.ClientError, OSError, asyncio.TimeoutError) as exc:
+        outcome = "failed_upstream"
+        reason = "timed out" if isinstance(exc, asyncio.TimeoutError) else str(exc)
+        message = f"upstream {backend.name}: {reason}"
+        job.error = (502, message)
+        log.warning("completions: %s", message)
+        if response is not None:
+            raise  # mid-stream: break the connection, the answer is incomplete
+        return error_response(502, message, type_="upstream_error")
     finally:
         counters[outcome] += 1
         await scheduler.release(job)
