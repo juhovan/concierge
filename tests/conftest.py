@@ -97,6 +97,13 @@ class FakeUpstream:
     async def _chat(self, request: web.Request) -> web.StreamResponse:
         body = await request.json()
         self.requests.append({"body": body, "headers": dict(request.headers)})
+        if body.get("x_test_mode") == "truncate":
+            # The engine dies mid-answer and the stream just ends.
+            resp = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+            await resp.prepare(request)
+            await self._send(resp, self._chunk("job-cut", body.get("model", ""), content="half an ans"))
+            await resp.write_eof()
+            return resp
         if body.get("x_test_mode") == "error500":
             # An engine-side failure: the answer never starts, so nothing here
             # is cancelable and no job id exists.
