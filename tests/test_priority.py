@@ -6,7 +6,9 @@ from __future__ import annotations
 import asyncio
 import json
 
-from conftest import BG_KEY, CHAT_KEY, Rig, make_backend, make_config, run
+import pytest
+
+from conftest import CHAT_KEY, Rig, make_backend, make_config, run
 
 from concierge.config import ApiKey
 
@@ -36,11 +38,7 @@ def test_priority_header_selects_the_level(rig):
         try:
             for raw, key, expected in [("1", CHAT_KEY, 1), ("2", CHAT_KEY, 2),
                                         ("3", CHAT_KEY, 3), ("4", CHAT_KEY, 4),
-                                        ("5", CHAT_KEY, 5), (" 4 ", CHAT_KEY, 4),
-                                        ("CHAT", CHAT_KEY, 1),
-                                        # The legacy word picks the bg lane too, so
-                                        # the shared-token rule wants the bg key.
-                                        ("Background", BG_KEY, 5)]:
+                                        ("5", CHAT_KEY, 5), (" 4 ", CHAT_KEY, 4)]:
                 task = asyncio.create_task(
                     r.client.post("/v1/chat/completions",
                                   json=chat_body(stream=True, x_test_mode="stall"),
@@ -61,34 +59,17 @@ def test_priority_header_selects_the_level(rig):
 
 
 def test_priority_defaults_path_and_key(rig):
-    """Absent header: /bg path -> 5, the chat key's default -> 1; the legacy
-    `background` word still registers the bg lane (strata_resume) on /v1."""
+    """Absent header: the /p5 path -> 5, the shared key's default -> 1."""
     async def scenario():
         r = rig()
         await r.start(pause_bg_during_chat=False, limit=2)
         try:
-            response = await r.client.post("/bg/v1/chat/completions", json=chat_body(),
-                                           headers=auth(BG_KEY))
-            assert response.status == 200
-            stats = await (await r.client.get("/stats", headers=auth(CHAT_KEY))).json()
-            assert stats["requests"]["accepted_bg"] == 1
-            assert stats["requests"]["accepted_p5"] == 1
-
-            response = await r.client.post("/v1/chat/completions", json=chat_body(),
-                                           headers=auth(CHAT_KEY))
-            assert response.status == 200
-            stats = await (await r.client.get("/stats", headers=auth(CHAT_KEY))).json()
-            assert stats["requests"]["accepted_p1"] == 1  # chat identity default
-
-            # `X-Priority: background` on the normal path: level 5 AND the bg
-            # lane registration (the request carries strata_resume upstream).
-            response = await r.client.post("/v1/chat/completions", json=chat_body(),
-                                           headers=auth(BG_KEY, **{"X-Priority": "background"}))
-            assert response.status == 200
-            assert r.fake.requests[-1]["body"].get("strata_resume") is True
-            stats = await (await r.client.get("/stats", headers=auth(CHAT_KEY))).json()
-            assert stats["requests"]["accepted_bg"] == 2
-            assert stats["requests"]["accepted_p5"] == 2
+            for path, level in (("/p5/v1", 5), ("/v1", 1)):
+                response = await r.client.post(f"{path}/chat/completions", json=chat_body(),
+                                               headers=auth(CHAT_KEY))
+                assert response.status == 200
+                stats = await (await r.client.get("/stats", headers=auth(CHAT_KEY))).json()
+                assert stats["requests"][f"accepted_p{level}"] == 1
         finally:
             await r.close()
 
@@ -100,7 +81,7 @@ def test_malformed_priority_header_is_400_after_auth(rig):
         r = rig()
         await r.start()
         try:
-            for raw in ("foo", "0", "6", "1.5"):
+            for raw in ("foo", "0", "6", "1.5", "background"):
                 response = await r.client.post("/v1/chat/completions", json=chat_body(),
                                                headers=auth(CHAT_KEY, **{"X-Priority": raw}))
                 assert response.status == 400, raw
@@ -258,14 +239,14 @@ def test_named_key_authenticates_and_attributes(rig):
             response = await r.client.post("/v1/chat/completions", json=chat_body(),
                                            headers=auth("nope"))
             assert response.status == 401
-            # With named keys configured the shared lane tokens keep working
-            # as identities of their own (default priorities 1 and 5).
-            response = await r.client.post("/bg/v1/chat/completions", json=chat_body(),
-                                           headers=auth(BG_KEY))
+            # With named keys configured the shared token keeps working as an
+            # identity of its own.
+            response = await r.client.post("/p5/v1/chat/completions", json=chat_body(),
+                                           headers=auth(CHAT_KEY))
             assert response.status == 200
             stats = await (await r.client.get("/stats", headers=auth(CHAT_KEY))).json()
-            assert set(stats["by_key"]) == {"ci", "laptop", "bg"}  # GETs attribute nothing
-            assert stats["by_key"]["bg"]["accepted"] == 1
+            assert set(stats["by_key"]) == {"ci", "laptop", "chat"}  # GETs attribute nothing
+            assert stats["by_key"]["chat"]["accepted"] == 1
         finally:
             await r.close()
 
@@ -282,7 +263,7 @@ def test_no_key_value_ever_leaks_to_stats_or_landing(rig):
             assert response.status == 200
             stats = await (await r.client.get("/stats", headers=auth("secret-ci"))).text()
             page = await (await r.client.get("/", headers=auth(CHAT_KEY))).text()
-            for secret in ("secret-ci", "secret-laptop", CHAT_KEY, BG_KEY):
+            for secret in ("secret-ci", "secret-laptop", CHAT_KEY):
                 assert secret not in stats, secret
                 assert secret not in page, secret
             assert '"ci"' in stats and ">ci<" in page  # names, always names
@@ -547,21 +528,21 @@ def test_unexposed_path_level_is_404_after_auth(rig):
     run(scenario())
 
 
-def test_legacy_bg_path_maps_to_level_5_and_keeps_counting(rig):
-    """The deprecated /bg path is exactly /p5: same level, same splicing, but
-    its counters still move accepted_bg (the frozen /stats keys)."""
+@pytest.mark.parametrize("levels", ((1, 2, 3, 4, 5), (1, 3)))
+def test_bg_path_is_the_worst_exposed_level(rig, levels):
+    """The old spelling keeps working for clients that still use it."""
     async def scenario():
         r = rig()
-        await r.start()
+        await r.start(config_overrides={"priorities": levels})
         try:
+            response = await r.client.get("/bg/v1/models", headers=auth(CHAT_KEY))
+            assert response.status == 200
             response = await r.client.post("/bg/v1/chat/completions",
-                                           json=chat_body(), headers=auth(BG_KEY))
+                                           json=chat_body(), headers=auth(CHAT_KEY))
             assert response.status == 200
             assert r.fake.requests[-1]["body"].get("strata_resume") is True
             stats = await (await r.client.get("/stats", headers=auth(CHAT_KEY))).json()
-            assert stats["requests"]["accepted_bg"] == 1
-            assert stats["requests"]["accepted_p5"] == 1
-            assert stats["requests"]["accepted_chat"] == 0
+            assert stats["requests"][f"accepted_p{levels[-1]}"] == 1
         finally:
             await r.close()
 
@@ -570,9 +551,8 @@ def test_legacy_bg_path_maps_to_level_5_and_keeps_counting(rig):
 
 def test_p5_path_registers_for_resume_and_splices_like_bg(rig):
     """The same preempt/resume dance as the legacy background job, but over
-    the /p5 path spelling with the shared chat key: preemptible work below
-    the best exposed level registers upstream (strata_resume) and resumes —
-    the lane no longer decides, preemptibility does."""
+    the /p5 path: preemptible work below the best exposed level registers
+    upstream (strata_resume) and resumes."""
     async def scenario():
         r = rig()
         await r.start()

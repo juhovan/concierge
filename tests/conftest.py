@@ -13,7 +13,6 @@ from concierge.app import create_app
 from concierge.config import Backend, Config
 
 CHAT_KEY = "chat-key"
-BG_KEY = "bg-key"
 
 
 def run(coro):
@@ -248,7 +247,6 @@ def make_config(backend: Backend, **overrides) -> Config:
         port=0,
         default_backend=backend.name,
         chat_api_key=CHAT_KEY,
-        bg_api_key=BG_KEY,
         models_cache_seconds=60,
         backends={backend.name: backend},
         aliases={},

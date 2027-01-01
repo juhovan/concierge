@@ -9,10 +9,13 @@ scheduler consume them.
 """
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import yaml
+
+log = logging.getLogger("concierge")
 
 CANCEL_NONE = "none"
 CANCEL_STRATA = "strata_cancel"
@@ -20,10 +23,8 @@ CANCELS = (CANCEL_NONE, CANCEL_STRATA)
 
 MAX_PRIORITY = 5
 DEFAULT_PRIORITIES: tuple[int, ...] = (1, 2, 3, 4, 5)
-# Priority of the implicit identities when no `api_keys` are configured: the
-# two-lane model, chat on top and background at the bottom.
+# Default priority of requests that use the shared `chat_api_key`.
 CHAT_IDENTITY_PRIORITY = 1
-BG_IDENTITY_PRIORITY = MAX_PRIORITY
 # Largest accepted request body, MiB. aiohttp's default is 1 MiB, which
 # rejects long multimodal transcripts with 413 "Maximum request body size
 # 1048576 exceeded." before the request reaches a handler; the cap stays
@@ -102,7 +103,6 @@ class Config:
     port: int
     default_backend: str
     chat_api_key: str
-    bg_api_key: str
     models_cache_seconds: float
     backends: dict[str, Backend]
     aliases: dict[str, str]
@@ -420,8 +420,7 @@ def _aliases(raw_value: object,
 def _priorities(raw_value: object) -> tuple[int, ...]:
     """Validate `priorities:` — distinct levels in 1..MAX_PRIORITY.
 
-    Exposing fewer levels is allowed (e.g. [1, 5] keeps the two-lane model
-    while the machinery is level-based); an empty or duplicate list cannot
+    Exposing fewer levels is allowed (e.g. [1, 5]); an empty or duplicate list cannot
     define an admission order, so it fails at load.
     """
     if raw_value is None:
@@ -490,9 +489,9 @@ def parse_config(raw: dict) -> Config:
     chat_api_key = raw.get("chat_api_key")
     if not isinstance(chat_api_key, str) or not chat_api_key:
         raise ConfigError("chat_api_key must be a non-empty string")
-    bg_api_key = raw.get("bg_api_key", chat_api_key)
-    if not isinstance(bg_api_key, str) or not bg_api_key:
-        raise ConfigError("bg_api_key must be a non-empty string")
+    if "bg_api_key" in raw:
+        log.warning("config: bg_api_key is no longer used; its token is rejected "
+                    "unless it is also the chat_api_key or one of the api_keys")
     priorities = _priorities(raw.get("priorities"))
     api_keys = _api_keys(raw.get("api_keys"), priorities)
     defaults = {
@@ -528,7 +527,6 @@ def parse_config(raw: dict) -> Config:
         port=port,
         default_backend=default_backend,
         chat_api_key=chat_api_key,
-        bg_api_key=bg_api_key,
         models_cache_seconds=_number(raw, "models_cache_seconds", 60, 0),
         backends=backends,
         aliases=aliases,

@@ -1,13 +1,13 @@
 """Per-session / per-flow usage stats keyed by request headers: header
 resolution and sanitization, aggregation for streaming and non-streaming
-requests, the timing/throughput math, the est_saved_s lane estimate, and
+requests, the timing/throughput math, and
 retention bounds — end to end over HTTP, plus registry unit tests."""
 
 from __future__ import annotations
 
 import asyncio
 
-from conftest import BG_KEY, CHAT_KEY, Rig, run
+from conftest import CHAT_KEY, Rig, run
 
 from concierge.session_stats import (MAX_FLOWS_PER_SESSION, MAX_SESSIONS,
                                      SESSION_TTL_S, SessionStats)
@@ -21,7 +21,7 @@ FLOW_METRIC_KEYS = {
     "accepted", "ok", "failed", "abandoned", "preempted", "resumed",
     "prompt_tokens", "completion_tokens", "total_tokens",
     "wait_s", "wait_count", "resume_wait_s", "run_s", "wall_s",
-    "tokens_per_s", "priorities", "est_saved_s",
+    "tokens_per_s", "priorities",
 }
 SESSION_METRIC_KEYS = FLOW_METRIC_KEYS | {"in_flight", "queued", "flows"}
 
@@ -333,9 +333,9 @@ def test_preemption_and_resume_are_counted_per_session(rig):
         try:
             async def background():
                 response = await r.client.post(
-                    "/bg/v1/chat/completions",
+                    "/p5/v1/chat/completions",
                     json=chat_body(stream=True, x_test_mode="stall"),
-                    headers=auth(BG_KEY, **{"X-Session-Id": "bg-sess"}), timeout=15)
+                    headers=auth(CHAT_KEY, **{"X-Session-Id": "bg-sess"}), timeout=15)
                 assert response.status == 200
                 return await response.text()
 
@@ -369,17 +369,16 @@ def test_preemption_and_resume_are_counted_per_session(rig):
     run(scenario())
 
 
-# ------------------------------------------------------------------ est_saved
+# ------------------------------------------------------------------ registry
 
 
 class _Job:
-    """Enough of a Job for the registry's finish(): ids, timing sums, the
-    resolved priority and the key default."""
+    """Enough of a Job for the registry's finish(): ids, timing sums and the
+    resolved priority."""
 
-    def __init__(self, priority=3, key_priority=3, wait_s=0.0, wait_count=1,
+    def __init__(self, priority=3, wait_s=0.0, wait_count=1,
                  run_s=0.0, submitted_at=0.0, resume_count=0, preempt_count=0):
         self.priority = priority
-        self.key_priority = key_priority
         self.wait_s = wait_s
         self.wait_count = wait_count
         self.resume_wait_s = 0.0
@@ -394,39 +393,12 @@ class _Job:
         self.abandoned = False
 
 
-def test_est_saved_boosted_vs_not():
-    """Boosted requests (level better than the key default) accrue
-    max(0, mean_wait[key_default] - actual_wait); the rest add 0. The
-    baseline mean is global across every session (one engine, one queue)."""
-    registry = SessionStats()
-    # Baseline: two finished p=3 requests waiting 2 s each -> mean 2.0.
-    registry.finish("base-1", "", _Job(priority=3, key_priority=3, wait_s=2.0), "ok")
-    registry.finish("base-2", "", _Job(priority=3, key_priority=3, wait_s=2.0), "ok")
-    assert registry.mean_wait(3) == 2.0
-
-    # Boosted: key default 3, ran at level 1, waited 0.5 s -> saved 1.5 s.
-    registry.finish("boosted", "", _Job(priority=1, key_priority=3, wait_s=0.5), "ok")
-    # Not boosted: key default 1, ran at 1, waited 9 s -> saves nothing.
-    registry.finish("plain", "", _Job(priority=1, key_priority=1, wait_s=9.0), "ok")
-    # Boosted but waited longer than the baseline -> clamped at 0, never
-    # negative.
-    registry.finish("slow-boost", "", _Job(priority=1, key_priority=3, wait_s=2.5), "ok")
-
-    sessions = registry.snapshot()
-    assert sessions["boosted"]["est_saved_s"] == 1.5
-    assert sessions["plain"]["est_saved_s"] == 0.0
-    assert sessions["slow-boost"]["est_saved_s"] == 0.0
-    # The baseline sessions themselves were not boosted: 0, never invented.
-    assert sessions["base-1"]["est_saved_s"] == 0.0
-    assert sessions["base-2"]["est_saved_s"] == 0.0
-
-
 def test_snapshot_copies_the_priorities_dict():
     """The stored dict must not leak into the snapshot: mutating the
     snapshot's priorities must not change the registry's counters."""
     registry = SessionStats()
     registry.accept("s", "f", 2)
-    registry.finish("s", "f", _Job(priority=2, key_priority=3), "ok")
+    registry.finish("s", "f", _Job(priority=2), "ok")
     snap = registry.snapshot()["s"]
     snap["priorities"]["2"] = 99
     assert registry.sessions["s"]["priorities"] == {"2": 1}
@@ -435,7 +407,7 @@ def test_snapshot_copies_the_priorities_dict():
 
 def test_tokens_per_s_and_total_derivation():
     registry = SessionStats()
-    job = _Job(priority=1, key_priority=1, run_s=4.0)
+    job = _Job(priority=1, run_s=4.0)
     job.usage_completion_tokens = 40
     job.usage_prompt_tokens = 10  # no total reported: derived
     registry.finish("s", "", job, "ok")
@@ -452,7 +424,7 @@ def test_retention_cap_evicts_least_recently_active():
     registry = SessionStats(max_sessions=3)
     for name in ("a", "b", "c"):
         registry.accept(name, "", 1)
-        registry.finish(name, "", _Job(priority=1, key_priority=1), "ok")
+        registry.finish(name, "", _Job(priority=1), "ok")
         # Distinct last_active per insert: bump a so it is the oldest.
         registry.sessions[name]["last_active"] -= 10
     registry.accept("d", "", 1)
@@ -476,7 +448,7 @@ def test_flow_cap_evicts_oldest_flow_buckets():
     registry = SessionStats(max_flows_per_session=3)
     for i in range(6):
         registry.accept("cap-sess", f"f{i}", 1)
-        registry.finish("cap-sess", f"f{i}", _Job(priority=1, key_priority=1), "ok")
+        registry.finish("cap-sess", f"f{i}", _Job(priority=1), "ok")
     session = registry.sessions["cap-sess"]
     assert len(session["flows"]) == 3
     assert set(session["flows"]) == {"f3", "f4", "f5"}

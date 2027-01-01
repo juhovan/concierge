@@ -18,22 +18,6 @@ Retention keeps memory bounded under attacker-chosen ids: at most
 least-recently-active sessions are evicted first. A session keeps at most
 `MAX_FLOWS_PER_SESSION` flow buckets the same way (one session id with
 unique flow ids cannot grow the map without limit).
-
-`est_saved_s` estimates what a boosted request saved by running on a better
-priority lane than its key's default, in seconds:
-
-    est_saved_s = sum over boosted requests of
-                 max(0, mean_wait[key_default] - actual_wait)
-
-where `mean_wait[level]` is the rolling mean admission wait of finished
-requests actually admitted at that level (all sessions, global), and
-"boosted" means the request's actual level is strictly better (lower number)
-than the key default it authenticated with. Non-boosted requests add 0.
-Caveats: a small mean sample is noisy; queueing theory says the saving is
-not the difference of raw waits alone (the lane's own queue depth matters);
-and the estimate attributes the whole wait delta to the lane. It is a rough
-guide — `wait_s` and the per-request raw numbers stay available for
-recomputation.
 """
 
 from __future__ import annotations
@@ -52,10 +36,7 @@ METRIC_INT_KEYS = ("accepted", "ok", "failed", "abandoned",
                    "preempted", "resumed",
                    "prompt_tokens", "completion_tokens", "total_tokens",
                    "wait_count")
-METRIC_FLOAT_KEYS = ("wait_s", "resume_wait_s", "run_s", "wall_s", "est_saved_s")
-
-# The rolling wait samples kept per priority level for est_saved_s.
-WAIT_SAMPLES = 50
+METRIC_FLOAT_KEYS = ("wait_s", "resume_wait_s", "run_s", "wall_s")
 
 
 def _new_metrics() -> dict:
@@ -76,9 +57,6 @@ class SessionStats:
         self.max_flows_per_session = max_flows_per_session
         self.sessions: dict[str, dict] = {}
         self.created = 0  # sessions ever added, for /metrics
-        # Rolling admission waits of finished requests, per priority level,
-        # for the est_saved_s baseline. Newest sample appended.
-        self._waits: dict[int, list[float]] = {}
 
     # ------------------------------------------------------------- recording
 
@@ -110,10 +88,6 @@ class SessionStats:
             return
         session = self._entry(session_id)
         bucket = self._flow(session, flow_id)
-        # The saving must be estimated against the baseline BEFORE this
-        # request's own wait sample joins the rolling mean (a boosted request
-        # must not raise its own baseline).
-        saving = self._boost_saving(job)
         for target in (bucket, session):
             target[outcome] += 1
             target["wait_s"] += job.wait_s
@@ -131,51 +105,17 @@ class SessionStats:
                 # Engines that report only the halves still get a total.
                 target["total_tokens"] += (job.usage_prompt_tokens
                                            + job.usage_completion_tokens)
-            target["est_saved_s"] += saving
             target["preempted"] += 1 if job.preempt_count else 0
             target["resumed"] += 1 if job.resume_count else 0
-        self._sample_wait(job)
         session["last_active"] = time.monotonic()
         self._evict_flows(session)
 
-    def _boost_saving(self, job) -> float:
-        """est_saved_s for one finished request: what running on a better
-        lane than the key default plausibly saved, in seconds (see the module
-        docstring for the formula and its caveats). 0 when the request was
-        not boosted, never generated a wait sample, or the baseline level has
-        no finished requests to compare against yet."""
-        if job.wait_count <= 0 or not job.priority or job.priority >= job.key_priority:
-            return 0.0
-        baseline = self.mean_wait(job.key_priority)
-        if baseline is None:
-            return 0.0
-        return max(0.0, baseline - job.wait_s)
-
-    def _sample_wait(self, job) -> None:
-        """One rolling mean-wait sample per level the request actually ran
-        at (the level the scheduler admitted it at, `job.priority` after the
-        submit's level snap)."""
-        if job.wait_count <= 0 or not job.priority:
-            return
-        samples = self._waits.setdefault(job.priority, [])
-        samples.append(job.wait_s / job.wait_count)
-        if len(samples) > WAIT_SAMPLES:
-            del samples[:-WAIT_SAMPLES]
-
     # --------------------------------------------------------------- queries
-
-    def mean_wait(self, level: int) -> float | None:
-        """Rolling mean admission wait of finished requests at `level`, or
-        None when none finished there yet."""
-        samples = self._waits.get(level)
-        if not samples:
-            return None
-        return sum(samples) / len(samples)
 
     def snapshot(self) -> dict:
         """`{session-id: {metrics..., in_flight, queued, flows: {flow-id:
         {metrics...}}}}`, least-recently-active last. Derived fields
-        (`tokens_per_s`, rounded `wait_s`/`run_s`/`wall_s`/`est_saved_s`/
+        (`tokens_per_s`, rounded `wait_s`/`run_s`/`wall_s`/
         `resume_wait_s`) are added to the copy; the stored entries stay raw
         sums so nothing double-counts across snapshots. Live in-flight/queued
         are merged in by the caller (app._global_by_session), which owns the

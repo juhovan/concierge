@@ -7,7 +7,7 @@ import json
 import shlex
 import aiohttp
 
-from conftest import BG_KEY, CHAT_KEY, Rig, run
+from conftest import CHAT_KEY, Rig, run
 
 from concierge.app import _discovery_metadata
 from concierge.config import parse_config
@@ -50,7 +50,7 @@ def test_health_is_open_and_reports_backends(rig):
     run(scenario())
 
 
-def test_auth_rejects_missing_wrong_and_cross_lane_tokens(rig):
+def test_auth_rejects_missing_and_wrong_tokens(rig):
     async def scenario():
         r = rig()
         await r.start()
@@ -60,32 +60,14 @@ def test_auth_rejects_missing_wrong_and_cross_lane_tokens(rig):
             response = await r.client.post("/v1/chat/completions", json=chat_body(),
                                            headers={"Authorization": "Bearer nope"})
             assert response.status == 401
-            response = await r.client.post("/bg/v1/chat/completions", json=chat_body(),
-                                           headers=r.headers(CHAT_KEY))
-            assert response.status == 401
-            response = await r.client.post("/v1/chat/completions", json=chat_body(),
-                                           headers=r.headers(BG_KEY))
+            response = await r.client.post("/p5/v1/chat/completions", json=chat_body(),
+                                           headers=r.headers("nope"))
             assert response.status == 401
             # Unknown paths are authenticated before the 404.
             response = await r.client.get("/v1/nope")
             assert response.status == 401
             response = await r.client.get("/v1/nope", headers=r.headers())
             assert response.status == 404
-        finally:
-            await r.close()
-
-    run(scenario())
-
-
-def test_x_priority_background_selects_the_background_lane(rig):
-    async def scenario():
-        r = rig()
-        await r.start()
-        try:
-            response = await r.client.post("/v1/chat/completions", json=chat_body(),
-                                           headers={**r.headers(BG_KEY), "X-Priority": "background"})
-            assert response.status == 200
-            assert (await response.json())["choices"][0]["message"]["content"] == "Q"
         finally:
             await r.close()
 
@@ -107,7 +89,7 @@ def test_models_are_merged_prefixed_and_cached(rig):
             assert by_id["abyss/fake-model"]["max_model_len"] == 270336
             assert "max_model_len" not in by_id["abyss/other-model"]
 
-            response = await r.client.get("/bg/v1/models", headers=r.headers(BG_KEY))
+            response = await r.client.get("/p5/v1/models", headers=r.headers(CHAT_KEY))
             assert response.status == 200
             assert r.fake.models_hits == 1  # second request served from the cache
         finally:
@@ -306,16 +288,16 @@ def test_alias_resolves_to_target_backend_and_model(rig):
     run(scenario())
 
 
-def test_alias_works_on_the_background_lane_and_completions(rig):
+def test_alias_works_on_a_level_path_and_completions(rig):
     async def scenario():
         r = rig()
         await r.start(config_overrides=dict(aliases=ALIAS_CONFIG["aliases"]), completions=True)
         try:
-            response = await r.client.post("/bg/v1/chat/completions",
-                                           json=chat_body(model="grunt"), headers=r.headers(BG_KEY))
+            response = await r.client.post("/p5/v1/chat/completions",
+                                           json=chat_body(model="grunt"), headers=r.headers(CHAT_KEY))
             assert response.status == 200
             assert r.fake.requests[-1]["body"]["model"] == "other-model"
-            assert r.fake.requests[-1]["body"]["strata_resume"] is True  # bg lane rules apply
+            assert r.fake.requests[-1]["body"]["strata_resume"] is True
             response = await r.client.post("/v1/completions",
                                            json={"model": "grunt", "prompt": "x"},
                                            headers=r.headers())
@@ -709,11 +691,11 @@ def test_preemption_cancels_resumes_and_splices_the_background_stream(rig):
         r = rig()
         await r.start()
         try:
-            bg_headers = {**r.headers(BG_KEY), "X-Claude-Code-Session-Id": "sess-1"}
+            bg_headers = {**r.headers(CHAT_KEY), "X-Claude-Code-Session-Id": "sess-1"}
 
             async def background():
                 response = await r.client.post(
-                    "/bg/v1/chat/completions",
+                    "/p5/v1/chat/completions",
                     json=chat_body(stream=True, x_test_mode="stall"),
                     headers=bg_headers, timeout=15)
                 assert response.status == 200
@@ -897,8 +879,7 @@ def test_no_configured_key_appears_on_the_landing_page(rig):
         try:
             response = await r.client.get("/", headers=r.headers())
             page = await response.text()
-            for key in (CHAT_KEY, BG_KEY):
-                assert key not in page
+            assert CHAT_KEY not in page
             assert "$LLM_TOKEN" in directions_block(page)  # placeholder only
         finally:
             await r.close()
@@ -954,7 +935,7 @@ def test_landing_page_and_stats_require_the_bearer_token(rig):
 EXPECTED_BACKEND_KEYS = {"name", "base_url", "limit", "cancel", "resume", "preempt",
                          "pause_bg_during_chat", "completions", "running", "queues",
                          "by_priority", "by_key", "bg_paused"}
-EXPECTED_REQUEST_KEYS = {"accepted_chat", "accepted_bg", "finished_ok", "failed_upstream",
+EXPECTED_REQUEST_KEYS = {"accepted", "finished_ok", "failed_upstream",
                          "abandoned_client", "preemptions", "resumptions",
                          "accepted_p1", "accepted_p2", "accepted_p3", "accepted_p4",
                          "accepted_p5"}
@@ -1009,9 +990,8 @@ def test_stats_counters_move_with_requests(rig):
                                            headers=r.headers())
             assert response.status == 200
             after = await counters()
-            assert after["accepted_chat"] == before["accepted_chat"] + 1
+            assert after["accepted"] == before["accepted"] + 1
             assert after["finished_ok"] == before["finished_ok"] + 1
-            assert after["accepted_bg"] == before["accepted_bg"]
             assert after["preemptions"] == before["preemptions"]
         finally:
             await r.close()
@@ -1029,11 +1009,11 @@ def test_preempted_background_job_counts_one_preemption(rig):
                 response = await r.client.get("/stats", headers=r.headers())
                 return (await response.json())["requests"]
 
-            bg_headers = {**r.headers(BG_KEY), "X-Claude-Code-Session-Id": "sess-1"}
+            bg_headers = {**r.headers(CHAT_KEY), "X-Claude-Code-Session-Id": "sess-1"}
 
             async def background():
                 response = await r.client.post(
-                    "/bg/v1/chat/completions",
+                    "/p5/v1/chat/completions",
                     json=chat_body(stream=True, x_test_mode="stall"),
                     headers=bg_headers, timeout=15)
                 return await response.text()
@@ -1049,8 +1029,7 @@ def test_preempted_background_job_counts_one_preemption(rig):
             stats = await counters()
             assert stats["preemptions"] == 1
             assert stats["resumptions"] == 1
-            assert stats["accepted_chat"] == 1
-            assert stats["accepted_bg"] == 1
+            assert stats["accepted"] == 2
             assert stats["finished_ok"] == 2  # the chat and the spliced background job
             assert stats["failed_upstream"] == 0
             assert stats["abandoned_client"] == 0
@@ -1070,11 +1049,11 @@ def test_snapshot_reports_queue_depth_while_the_upstream_is_busy(rig):
         r = rig()
         await r.start(preempt=False)
         try:
-            bg_headers = {**r.headers(BG_KEY), "X-Claude-Code-Session-Id": "sess-1"}
+            bg_headers = {**r.headers(CHAT_KEY), "X-Claude-Code-Session-Id": "sess-1"}
 
             async def background():
                 response = await r.client.post(
-                    "/bg/v1/chat/completions",
+                    "/p5/v1/chat/completions",
                     json=chat_body(stream=True, x_test_mode="stall"),
                     headers=bg_headers, timeout=15)
                 return await response.text()
@@ -1089,7 +1068,7 @@ def test_snapshot_reports_queue_depth_while_the_upstream_is_busy(rig):
                 await asyncio.sleep(0.01)
             snap = scheduler.snapshot()
             assert len(snap["running"]) == 1
-            assert snap["running"][0]["lane"] == "bg"
+            assert snap["running"][0]["priority"] == 5
             assert snap["running"][0]["priority"] == 5
             assert snap["running"][0]["model"] == "abyss/fake-model"
             assert snap["running"][0]["started"] is True
@@ -1179,7 +1158,7 @@ def test_client_disconnect_midstream_finishes_as_abandoned(rig):
                 if loop.time() > deadline:
                     raise AssertionError("abandoned_client never moved")
                 await asyncio.sleep(0.02)
-            assert stats["accepted_chat"] == 1
+            assert stats["accepted"] == 1
             assert stats["finished_ok"] == 0
             assert stats["failed_upstream"] == 0
         finally:
@@ -1206,8 +1185,8 @@ def stall_chat_task(r) -> "asyncio.Task":
 
 def bg_task(r, **overrides):
     return asyncio.create_task(
-        r.client.post("/bg/v1/chat/completions", json=chat_body(**overrides),
-                      headers=r.headers(BG_KEY), timeout=15))
+        r.client.post("/p5/v1/chat/completions", json=chat_body(**overrides),
+                      headers=r.headers(CHAT_KEY), timeout=15))
 
 
 def test_background_submissions_wait_while_a_chat_holds_a_two_slot_backend(rig):
@@ -1239,7 +1218,7 @@ def test_background_submissions_wait_while_a_chat_holds_a_two_slot_backend(rig):
             assert stats["by_priority"]["1"]["in_flight"] == 1
             assert stats["by_priority"]["5"]["queued"] == 2
             assert [j["priority"] for j in stats["running"]] == [1]
-            assert [j["lane"] for j in stats["running"]] == ["chat"]
+            assert [j["priority"] for j in stats["running"]] == [1]
 
             r.fake.gate.set()  # the chat ends; only now may the bg queue drain
             assert (await asyncio.wait_for(chat_task, 15)).status == 200
@@ -1288,7 +1267,7 @@ def test_pause_bg_during_chat_false_runs_background_alongside_the_chat(rig):
             assert (await asyncio.wait_for(first, 15)).status == 200
             assert (await asyncio.wait_for(second, 15)).status == 200
             running = r.router.app["schedulers"]["abyss"].snapshot()["running"]
-            assert [j["lane"] for j in running] == ["chat"]
+            assert [j["priority"] for j in running] == [1]
             assert len(r.fake.requests) == 3
 
             stats = await stats_backends_of(r)
