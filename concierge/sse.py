@@ -82,6 +82,14 @@ class Accumulator:
             return None
         return {"name": fc.get("name", ""), "arguments": fc.get("arguments", "")}
 
+    def tool_names(self) -> list[str]:
+        """The names of the tools the model called, one entry per call."""
+        names = [call["function"]["name"] for call in self.collected_tool_calls()]
+        fc = self.collected_function_call()
+        if fc is not None:
+            names.append(fc["name"])
+        return [name for name in names if name]
+
     def empty(self) -> bool:
         # A segment that produced only a tool call is not empty: its partial
         # turn must be replayed on a resume.
@@ -112,6 +120,19 @@ def role_only(chunk: dict) -> bool:
         if choice.get("finish_reason"):
             return False
     return True
+
+
+def has_output(chunk: dict) -> bool:
+    """True when the chunk carries generated text or a tool call. Some engines
+    open the stream before they read the prompt, so the first chunk alone does
+    not mean the first token. `reasoning` is vLLM's name for
+    `reasoning_content`."""
+    for choice in chunk.get("choices") or []:
+        delta = choice.get("delta") or {}
+        if any(delta.get(key) for key in
+               ("content", "reasoning_content", "reasoning", "tool_calls", "function_call")):
+            return True
+    return False
 
 
 class SSEParser:

@@ -71,6 +71,7 @@ class Job:
         self.abandoned = False
         self.failed_sent = False
         self.error: tuple[int, object] | None = None
+        self.hide_usage = False  # concierge, not the client, asked for stream usage
         # Per-request session-stats counters: how many times this request was
         # preempted mid-answer and resumed after it (segment counts; the
         # global `preemptions` counter stays scheduler-trigger based).
@@ -89,11 +90,27 @@ class Job:
         self.usage_prompt_tokens: int = 0
         self.usage_completion_tokens: int = 0
         self.usage_total_tokens: int = 0
+        # Output clocks for /metrics, time.monotonic(). Unlike
+        # `segment_started_at` they start at real output, not at the first chunk.
+        self.admitted_at: float | None = None        # first slot
+        self.first_output_at: float | None = None    # first output of the request
+        self.segment_output_at: float | None = None  # first output of the current segment
+        self.last_output_at: float | None = None
+
+    def record_output(self, now: float) -> None:
+        """A chunk with generated output arrived."""
+        if self.first_output_at is None:
+            self.first_output_at = now
+        if self.segment_output_at is None:
+            self.segment_output_at = now
+        self.last_output_at = now
 
     def record_admit(self, now: float) -> None:
         """The job was admitted to a slot; account the wait just ended. The
         wait runs from the last queue entry (`queued_at`, set before every
         submit, including a re-queue after preemption)."""
+        if self.admitted_at is None:
+            self.admitted_at = now
         if not self._waiting:
             return
         self._waiting = False
@@ -193,6 +210,9 @@ class BackendScheduler:
         self._resume: deque[Job] = deque()
         self._task: asyncio.Task | None = None
         self.preemptions = 0  # preempt.set() triggers; the landing page counter
+        self._occupancy_at = time.monotonic()
+        self._busy_s = 0.0  # time with at least one running job
+        self._slot_s = 0.0  # the same, times the number of running jobs
 
     @property
     def floor(self) -> int:
@@ -241,8 +261,19 @@ class BackendScheduler:
     async def release(self, job: Job) -> None:
         async with self._cond:
             if job in self._running:
+                self.occupancy()
                 self._running.remove(job)
             self._cond.notify_all()
+
+    def occupancy(self) -> tuple[float, float]:
+        """Lifetime (busy seconds, slot seconds), brought up to date. Called
+        before every change to `_running`, and by the metrics at scrape time."""
+        now = time.monotonic()
+        elapsed, self._occupancy_at = now - self._occupancy_at, now
+        if self._running:
+            self._busy_s += elapsed
+            self._slot_s += elapsed * len(self._running)
+        return self._busy_s, self._slot_s
 
     async def wake(self) -> None:
         """A job reached its first token; re-evaluate preemption."""
@@ -265,6 +296,7 @@ class BackendScheduler:
                 if len(self._running) < self.backend.limit:
                     job = self._pick()
                     if job is not None:
+                        self.occupancy()
                         self._running.append(job)
                         job.admit.set()
                         continue
