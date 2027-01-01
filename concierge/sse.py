@@ -3,39 +3,58 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, field
 
 
 class ClientGone(Exception):
     """The downstream client closed the connection."""
 
 
-@dataclass
 class Accumulator:
-    """What a completion has produced so far, across preemption segments."""
+    """What a completion has produced so far, across preemption segments.
 
-    content: str = ""
-    reasoning: str = ""
-    tool_calls: bool = False
-    finish_reason: str | None = None
-    usage: dict | None = None
-    # Streamed tool-call pieces, merged by index (the way a non-streaming reply
-    # carries them): index -> {"id", "type", "function": {"name", "arguments"}}.
-    # `feed` appends each piece's name/arguments; `collected_tool_calls` returns
-    # the merged list. Without this a non-streaming client (whose reply is
-    # rebuilt from the accumulated deltas in `_final_json`) would get the
-    # content but lose every tool call the model made.
-    _calls: dict = field(default_factory=dict)
-    # The legacy `function_call` deltas, kept separately: a legacy client asks
-    # for `message.function_call`, so the call is rebuilt in that shape instead
-    # of being folded into `tool_calls` (where it would need a synthesized id).
-    _fn_call: dict = field(default_factory=dict)
+    The pieces stay in lists and are joined when somebody asks. Appending to a
+    growing string copies it every time, which took most of a minute of the
+    event loop for one answer of 369,000 tokens."""
+
+    def __init__(self) -> None:
+        self.tool_calls = False
+        self.finish_reason: str | None = None
+        self.usage: dict | None = None
+        self._content: list[str] = []
+        self._reasoning: list[str] = []
+        # The field the engine used: `reasoning_content`, or `reasoning` in
+        # newer vLLM. The rebuilt message uses the same one.
+        self._reasoning_key = "reasoning_content"
+        # Streamed tool-call pieces, merged by index (the way a non-streaming
+        # reply carries them): index -> {"id", "type", "name", "arguments"},
+        # the last two as lists of pieces. Without this a non-streaming client
+        # (whose reply is rebuilt in `_final_json`) would get the content but
+        # lose every tool call the model made.
+        self._calls: dict[int, dict] = {}
+        # The legacy `function_call` deltas, kept separately: a legacy client
+        # asks for `message.function_call`, so the call is rebuilt in that
+        # shape instead of being folded into `tool_calls` (where it would need
+        # a synthesized id).
+        self._fn_call: dict[str, list[str]] = {"name": [], "arguments": []}
+
+    @property
+    def content(self) -> str:
+        return "".join(self._content)
+
+    @property
+    def reasoning(self) -> str:
+        return "".join(self._reasoning)
 
     def feed(self, chunk: dict) -> None:
         for choice in chunk.get("choices") or []:
             delta = choice.get("delta") or {}
-            self.content += delta.get("content") or ""
-            self.reasoning += delta.get("reasoning_content") or ""
+            if delta.get("content"):
+                self._content.append(delta["content"])
+            for key in ("reasoning_content", "reasoning"):
+                if delta.get(key):
+                    self._reasoning_key = key
+                    self._reasoning.append(delta[key])
+                    break  # an engine that sends both repeats itself
             for tc in delta.get("tool_calls") or []:
                 self.tool_calls = True
                 self._merge_call(tc)
@@ -43,11 +62,8 @@ class Accumulator:
                 self.tool_calls = True
                 # legacy function_call: one call, its name/arguments appended
                 # across deltas (no index, no nested "function" wrapper).
-                fc = delta["function_call"]
-                self._fn_call.setdefault("name", "")
-                self._fn_call.setdefault("arguments", "")
-                self._fn_call["name"] += fc.get("name") or ""
-                self._fn_call["arguments"] += fc.get("arguments") or ""
+                for key, pieces in self._fn_call.items():
+                    pieces.append(delta["function_call"].get(key) or "")
             if choice.get("finish_reason"):
                 self.finish_reason = choice["finish_reason"]
         if chunk.get("usage"):
@@ -60,27 +76,28 @@ class Accumulator:
             # belongs to the call being written, so it appends to the last one
             # instead of starting a new call.
             index = max(self._calls) if self._calls else 0
-        cur = self._calls.setdefault(index, {"id": None, "type": "function",
-                                             "function": {"name": "", "arguments": ""}})
+        cur = self._calls.setdefault(
+            index, {"id": None, "type": "function", "name": [], "arguments": []})
         if tc.get("id"):
             cur["id"] = tc["id"]
         if tc.get("type"):
             cur["type"] = tc["type"]
         fn = tc.get("function") or {}
-        cur["function"]["name"] += fn.get("name") or ""
-        cur["function"]["arguments"] += fn.get("arguments") or ""
+        cur["name"].append(fn.get("name") or "")
+        cur["arguments"].append(fn.get("arguments") or "")
 
     def collected_tool_calls(self) -> list[dict]:
         """The merged tool calls in index order, or [] when none were made."""
-        return [self._calls[i] for i in sorted(self._calls)]
+        return [{"id": call["id"], "type": call["type"],
+                 "function": {"name": "".join(call["name"]),
+                              "arguments": "".join(call["arguments"])}}
+                for _, call in sorted(self._calls.items())]
 
     def collected_function_call(self) -> dict | None:
         """The legacy `function_call`, or None when the model made no call that
         way (an emptied name means a stray empty delta, not a call)."""
-        fc = self._fn_call
-        if not fc.get("name") and not fc.get("arguments"):
-            return None
-        return {"name": fc.get("name", ""), "arguments": fc.get("arguments", "")}
+        fc = {key: "".join(pieces) for key, pieces in self._fn_call.items()}
+        return fc if fc["name"] or fc["arguments"] else None
 
     def tool_names(self) -> list[str]:
         """The names of the tools the model called, one entry per call."""
@@ -93,12 +110,13 @@ class Accumulator:
     def empty(self) -> bool:
         # A segment that produced only a tool call is not empty: its partial
         # turn must be replayed on a resume.
-        return not self.content and not self.reasoning and not self.tool_calls
+        return not self._content and not self._reasoning and not self.tool_calls
 
     def assistant_message(self) -> dict:
+        """The answer so far as one message, for a resume or a JSON reply."""
         message = {"role": "assistant", "content": self.content}
-        if self.reasoning:
-            message["reasoning_content"] = self.reasoning
+        if self._reasoning:
+            message[self._reasoning_key] = self.reasoning
         calls = self.collected_tool_calls()
         if calls:
             message["tool_calls"] = calls
@@ -111,15 +129,8 @@ class Accumulator:
 def role_only(chunk: dict) -> bool:
     """True for the `{"delta": {"role": "assistant"}}` opener a segment starts with."""
     choices = chunk.get("choices")
-    if not choices:
-        return False
-    for choice in choices:
-        delta = choice.get("delta") or {}
-        if any(delta.get(key) for key in ("content", "reasoning_content", "tool_calls", "function_call")):
-            return False
-        if choice.get("finish_reason"):
-            return False
-    return True
+    return (bool(choices) and not has_output(chunk)
+            and not any(choice.get("finish_reason") for choice in choices))
 
 
 def has_output(chunk: dict) -> bool:

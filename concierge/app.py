@@ -775,18 +775,8 @@ def _final_json(job: Job) -> web.Response:
     if job.error is not None:
         status, message = job.error
         return web.json_response(_error(str(message), "upstream_error", status), status=status)
-    message = {"role": "assistant", "content": job.accum.content}
-    if job.accum.reasoning:
-        message["reasoning_content"] = job.accum.reasoning
-    # The reply is rebuilt from the accumulated streaming deltas, so the tool
-    # calls they carried have to be re-attached here or a non-streaming client
-    # never sees the calls the model made.
-    calls = job.accum.collected_tool_calls()
-    if calls:
-        message["tool_calls"] = calls
-    fc = job.accum.collected_function_call()
-    if fc:
-        message["function_call"] = fc
+    # Rebuilt from the streamed deltas, tool calls and reasoning included.
+    message = job.accum.assistant_message()
     payload = {
         "id": job.completion_id,
         "object": "chat.completion",

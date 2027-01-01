@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import time
+
 import pytest
 
 from concierge.sse import Accumulator, ClientGone, SSEParser, Streamer, role_only
@@ -174,3 +176,31 @@ def test_streamer_raises_client_gone_on_reset():
 
     import asyncio
     asyncio.run(scenario())
+
+
+def test_reasoning_is_kept_under_the_name_the_engine_uses():
+    for key in ("reasoning_content", "reasoning"):
+        accum = Accumulator()
+        chunk = {"choices": [{"delta": {key: "think "}}]}
+        assert not role_only(chunk)  # a resume must not drop it as an opener
+        accum.feed(chunk)
+        accum.feed({"choices": [{"delta": {key: "hard"}}]})
+        accum.feed({"choices": [{"delta": {"content": "yes"}}]})
+        assert accum.assistant_message() == {
+            "role": "assistant", "content": "yes", key: "think hard"}
+
+
+def test_both_reasoning_names_at_once_are_not_doubled():
+    accum = Accumulator()
+    accum.feed({"choices": [{"delta": {"reasoning_content": "a", "reasoning": "a"}}]})
+    assert accum.reasoning == "a"
+
+
+def test_long_answers_accumulate_in_linear_time():
+    accum = Accumulator()
+    chunk = {"choices": [{"delta": {"content": "abcd"}}]}
+    started = time.process_time()
+    for _ in range(300_000):
+        accum.feed(chunk)
+    assert len(accum.content) == 1_200_000
+    assert time.process_time() - started < 5  # about 0.2 s; the old code took 30
