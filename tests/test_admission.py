@@ -1,81 +1,22 @@
 from __future__ import annotations
 
 import asyncio
+import random
+import time
 
 from conftest import make_backend, run
 
-from concierge.admission import (background_wait_threshold, can_admit_priority,
-                                 prompt_char_count, prompt_length_class,
-                                 should_admit_background)
+from concierge.admission import (can_admit_priority, hold_seconds, prompt_char_count,
+                                 prompt_length_class)
 from concierge.scheduler import BackendScheduler, Job
 
 
-def decide(**overrides) -> bool:
-    values = dict(total_slots=4, foreground_running=2, background_running=0,
-                  wait_seconds=60, prompt_chars=1000, max_tokens=1000)
-    values.update(overrides)
-    return should_admit_background(**values)
-
-
-def test_owner_matrix_generalizes_across_slot_counts():
-    # The exact four-slot sketch: 2/1/3 foreground jobs need 60/30/120 seconds.
-    for foreground, threshold in ((2, 60), (1, 30), (3, 120)):
-        for wait, expected in ((threshold - 0.001, False),
-                               (threshold, True),
-                               (threshold + 0.001, True)):
-            assert decide(foreground_running=foreground,
-                          wait_seconds=wait) is expected
-    # With no foreground work, a free slot admits without a background wait.
-    assert decide(foreground_running=0, wait_seconds=0) is True
-    # One slot busy has no free slot, regardless of wait or prompt size.
-    assert decide(total_slots=1, foreground_running=1,
-                  wait_seconds=10_000, prompt_chars=0) is False
-    # General N: the base doubles for each additional foreground job.
-    for slots in range(1, 9):
-        for foreground in range(slots + 1):
-            if foreground == slots:
-                assert decide(total_slots=slots, foreground_running=foreground,
-                              wait_seconds=10_000) is False
-                continue
-            threshold = background_wait_threshold(foreground)
-            if foreground == 0:
-                assert decide(total_slots=slots, foreground_running=foreground,
-                              wait_seconds=0) is True
-                assert decide(total_slots=slots, foreground_running=foreground,
-                              wait_seconds=-0.001) is False
-            else:
-                assert decide(total_slots=slots, foreground_running=foreground,
-                              wait_seconds=threshold - 0.001) is False
-                assert decide(total_slots=slots, foreground_running=foreground,
-                              wait_seconds=threshold) is True
-                assert decide(total_slots=slots, foreground_running=foreground,
-                              wait_seconds=threshold + 0.001) is True
-
-
-def test_full_occupancy_background_cap_and_idle_fifo_capacity():
-    assert decide(total_slots=4, foreground_running=4, wait_seconds=999) is False
-    assert decide(total_slots=4, foreground_running=1,
-                  background_running=1, wait_seconds=999) is False
-    assert decide(total_slots=2, foreground_running=1,
-                  background_running=0, wait_seconds=30) is True
-    assert decide(total_slots=2, foreground_running=0,
-                  background_running=1, wait_seconds=0) is True
-
-
-def test_short_prompt_and_small_output_get_earlier_admission():
-    for prompt_chars, max_tokens, expected in (
-            (256, 1000, True), (257, 1000, False),
-            (1000, 256, True), (1000, 257, False),
-            (1000, None, False)):
-        assert decide(wait_seconds=0, prompt_chars=prompt_chars,
-                      max_tokens=max_tokens) is expected
-    assert decide(wait_seconds=59.999, prompt_chars=1000) is False
-    assert decide(wait_seconds=60, prompt_chars=1000) is True
-    # A short prompt still cannot bypass the one-background cap or full limit.
-    assert decide(short_wait_seconds=0, wait_seconds=0,
-                  background_running=1) is False
-    assert decide(short_wait_seconds=0, wait_seconds=0,
-                  foreground_running=4) is False
+def test_hold_doubles_per_better_job_and_short_prompts_have_their_own():
+    assert [hold_seconds(n) for n in range(5)] == [0, 30, 60, 120, 240]
+    assert hold_seconds(3, wait_base_seconds=7) == 28
+    assert hold_seconds(3, short=True) == 0
+    assert hold_seconds(3, short=True, short_wait_seconds=2) == 2
+    assert hold_seconds(0, short=True, short_wait_seconds=2) == 0
 
 
 def test_prompt_classification_handles_chat_completion_and_multimodal_bodies():
@@ -93,14 +34,6 @@ def test_prompt_classification_handles_chat_completion_and_multimodal_bodies():
                                 "max_completion_tokens": 300}) == "long"
     assert prompt_length_class({"messages": [{"content": "x"*300}],
                                 "max_tokens": True}) == "long"
-
-
-def test_pure_function_is_deterministic_for_custom_thresholds():
-    first = decide(wait_base_seconds=7, short_wait_seconds=2,
-                   wait_seconds=28, foreground_running=3)
-    second = decide(wait_base_seconds=7, short_wait_seconds=2,
-                    wait_seconds=28, foreground_running=3)
-    assert first is second is True
 
 
 def test_priority_headroom_and_lower_priority_matrix():
@@ -211,3 +144,70 @@ def test_scheduler_never_admits_background_beside_a_full_single_slot():
             await scheduler.stop()
 
     run(scenario())
+
+
+def test_every_held_level_is_admitted_and_a_better_one_never_waits_longer():
+    """p2-p4 used to wait for a running p1 to end, while p5 got in after its threshold."""
+    async def admitted_after(priority: int) -> float:
+        backend = make_backend("http://x/v1", limit=4, bg_wait_base_seconds=0.1)
+        scheduler = BackendScheduler(backend)
+        await scheduler.start()
+        try:
+            running = make_job(backend)
+            running.priority = 1
+            await scheduler.submit(running)
+            await asyncio.wait_for(running.admit.wait(), 1)
+            waiting = make_job(backend)
+            waiting.priority = priority
+            await scheduler.submit(waiting)
+            await asyncio.wait_for(waiting.admit.wait(), 1)
+            return time.monotonic() - waiting.queued_at
+        finally:
+            await scheduler.stop()
+
+    waits = [run(admitted_after(priority)) for priority in (2, 3, 4, 5)]
+    assert all(0.1 <= wait < 0.3 for wait in waits), waits
+
+
+def test_random_schedules_keep_the_invariants():
+    """Nobody overtakes a better level, the occupancy rules hold, all jobs finish."""
+    async def scenario(seed: int):
+        rng = random.Random(seed)
+        backend = make_backend("http://x/v1", limit=rng.choice((1, 2, 4)), cancel="none",
+                               resume=False, preempt=False, bg_wait_base_seconds=0.002)
+        scheduler = BackendScheduler(backend)
+        await scheduler.start()
+        admitted: list[Job] = []
+        pick = scheduler._pick
+
+        def checked_pick():
+            waiting = [item.priority for queue in scheduler._q.values() for item in queue]
+            before = [item.priority for item in scheduler._running]
+            picked = pick()
+            if picked is not None:
+                assert picked.priority == min(waiting)
+                assert can_admit_priority(total_slots=backend.limit, priority=picked.priority,
+                                          running_priorities=before)
+                admitted.append(picked)
+            return picked
+
+        scheduler._pick = checked_pick
+
+        async def client():
+            await asyncio.sleep(rng.random() * 0.03)
+            item = make_job(backend)
+            item.priority = rng.randint(1, 5)
+            await scheduler.submit(item)
+            await item.admit.wait()
+            await asyncio.sleep(rng.random() * 0.004)
+            await scheduler.release(item)
+
+        try:
+            await asyncio.wait_for(asyncio.gather(*(client() for _ in range(40))), 20)
+            assert len(admitted) == 40
+            assert not scheduler._running and not scheduler._task.done()
+        finally:
+            await scheduler.stop()
+
+    for seed in range(15):
+        run(scenario(seed))

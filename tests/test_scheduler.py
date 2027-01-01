@@ -310,7 +310,7 @@ def test_top_priority_job_is_never_preemptable():
 
 def test_waiting_foreground_queue_keeps_priority_over_p5():
     async def scenario():
-        backend = make_backend("http://x/v1", limit=4, bg_short_wait_seconds=0)
+        backend = make_backend("http://x/v1", limit=4, bg_short_wait_seconds=60)
         scheduler = BackendScheduler(backend)
         await scheduler.start()
         try:
@@ -320,13 +320,12 @@ def test_waiting_foreground_queue_keeps_priority_over_p5():
             background = job("bg", backend, priority=5)
             background_task = asyncio.create_task(scheduler.submit(background))
             await asyncio.sleep(0.02)
-            # The short p5 would otherwise be immediately eligible, but a
-            # waiting p2 must retain its strict-priority place.
+            # Both are held beside p1, and the p2 that came later is first in line.
             waiting = job("bg", backend, priority=2)
             waiting_task = asyncio.create_task(scheduler.submit(waiting))
             await asyncio.sleep(0.03)
             assert not background.admit.is_set()
-            assert not waiting.admit.is_set()  # pause gate holds p2 while p1 runs
+            assert not waiting.admit.is_set()
             assert list(scheduler._q[5]) == [background]
             assert list(scheduler._q[2]) == [waiting]
 
@@ -651,8 +650,8 @@ def test_delayed_p5_still_cannot_consume_reserved_slot():
 
     # The long-prompt wait has elapsed, but three running jobs already fill
     # all non-reserved capacity.
-    assert scheduler._background_due(background, 1.0)
-    assert scheduler._pick_background(1.0) is None
+    assert scheduler._hold(background) < 1.0
+    assert scheduler._pick() is None
     assert list(scheduler._q[5]) == [background]
 
 

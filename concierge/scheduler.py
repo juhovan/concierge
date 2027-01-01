@@ -16,9 +16,7 @@ import time
 import uuid
 from collections import deque
 
-from .admission import (background_wait_threshold, can_admit_priority,
-                       prompt_char_count, prompt_length_class, request_max_tokens,
-                       should_admit_background)
+from .admission import can_admit_priority, hold_seconds, prompt_length_class
 from .config import DEFAULT_PRIORITIES, Backend
 from .sse import Accumulator
 
@@ -165,29 +163,17 @@ class BackendScheduler:
     chat > resume > bg order — it keeps flowing at a high priority instead of
     queueing with new submissions. `limit` counts slots across all levels.
 
-    With `backend.pause_bg_during_chat` (the default) the generalization of
-    "a running chat holds back new background submissions" is: while any new
-    job at priority `p` occupies a slot, no *new* submission at a strictly
-    worse level (higher number) is admitted on this backend, even into a free
-    slot; at/better levels retain their queue priority, but the general
-    reserve and one-lower rules still apply. A job can never wait behind the
-    gate for its own level or a better one. When the best running job sits at
-    the top level this is precisely the old "pause bg while a chat runs". The
-    original preemption limits carry over: jobs already
-    generating are not stopped (that is the `preempt` path, and a running job
-    already holds its slot — pausing it wins nothing), and the gate only ever
-    holds back work strictly below what is running, so it cannot deadlock; at
-    the top floor the scan is uncut and with `limit: 1` it is a no-op.
-
     Every admission below p1 must leave one slot free when the backend limit
     permits; p1 can use every slot. If any running job has a better priority,
     at most one lower-priority job may run concurrently, including resumed
     segments.
 
-    With `pause_bg_during_chat` enabled, new jobs at the lowest exposed level
-    additionally wait for the dynamic threshold in `admission.py`. That wait
-    rule is additional to the p1 carve-out and capacity invariants, which
-    apply to every admission path, not just newly submitted p5 jobs.
+    With `backend.pause_bg_during_chat` (the default) a new job does not join a
+    running job of a better priority at once, even into a free slot: it first
+    waits `admission.hold_seconds`. The rule is the same for every level, and a
+    better level never waits longer than a worse one. The hold only concerns
+    *new* jobs below what is running: jobs already generating are not stopped
+    (that is the `preempt` path), and resumed segments are not held.
 
     Preemption: when every slot is busy, the best level that has a waiting
     *new* job (never the resume queue — a resumed segment is continuing work,
@@ -300,9 +286,9 @@ class BackendScheduler:
                         self._running.append(job)
                         job.admit.set()
                         continue
-                # A queued p5 head may become eligible without a release or a
-                # new submission. Wake at its exact threshold; no polling tick.
-                wake_at = self._background_wake_at()
+                # A held job may become eligible without a release or a new
+                # submission. Wake exactly then; no polling tick.
+                wake_at = self._wake_at()
                 timeout = None
                 if wake_at is not None:
                     timeout = max(0.0, wake_at - time.monotonic())
@@ -311,40 +297,46 @@ class BackendScheduler:
                 except TimeoutError:
                     pass
 
-    def _background_wake_at(self) -> float | None:
-        """The next time the p5 head's wait threshold can change, if any."""
-        if (not self.backend.pause_bg_during_chat
-                or not self._q[self.levels[-1]] or not self._running):
-            return None
-        # A queued foreground job or resumed segment retains priority over
-        # p5; its own admission/release will wake the scheduler.
-        if self._resume or any(self._q[level] for level in self.levels[:-1]):
-            return None
-        foreground = [job for job in self._running
-                      if job.priority < self.levels[-1]]
-        if not foreground:
-            return None
-        if not self._can_admit(self._q[self.levels[-1]][0]):
-            return None
-        head = self._q[self.levels[-1]][0]
+    def _next_queue(self) -> deque[Job] | None:
+        """The queue whose head is next in line: strictly by level, with the
+        resumed segments directly below the top level."""
+        for level in self.levels:
+            if self._q[level]:
+                return self._q[level]
+            if level == self.floor and self._resume:
+                return self._resume
+        return None
+
+    def _hold(self, job: Job) -> float:
+        """Seconds a new job has to wait in total beside the better-priority
+        jobs running now; 0 when nothing holds it. A running resumed segment
+        holds back only the lowest level."""
+        if not self.backend.pause_bg_during_chat:
+            return 0.0
+        lowest = job.priority == self.levels[-1]
+        better = sum(running.priority < job.priority and (lowest or not running.resuming)
+                     for running in self._running)
+        if not better:
+            return 0.0
         short = prompt_length_class(
-            head.body, short_prompt_chars=self.backend.short_prompt_chars,
+            job.body, short_prompt_chars=self.backend.short_prompt_chars,
             short_max_tokens=self.backend.short_max_tokens) == "short"
-        threshold = background_wait_threshold(
-            len(foreground), short=short,
-            wait_base_seconds=self.backend.bg_wait_base_seconds,
-            short_wait_seconds=self.backend.bg_short_wait_seconds)
-        if threshold <= 0:
-            # Submission, release and foreground wakeups already cover an
-            # immediately eligible head; avoid a zero-timeout busy loop if a
-            # higher-priority queue temporarily blocks it.
+        return hold_seconds(better, short=short,
+                            wait_base_seconds=self.backend.bg_wait_base_seconds,
+                            short_wait_seconds=self.backend.bg_short_wait_seconds)
+
+    def _wake_at(self) -> float | None:
+        """When the next job in line stops being held, if that is all it waits for."""
+        queue = self._next_queue()
+        if queue is None or queue is self._resume or not self._can_admit(queue[0]):
             return None
-        return head.queued_at + threshold
+        hold = self._hold(queue[0])
+        return queue[0].queued_at + hold if hold > 0 else None
 
     def _pause_floor(self) -> int | None:
-        """The best priority among running new jobs; while one runs, strictly
-        worse levels are held off new submissions (see the class docstring).
-        None when nothing gates."""
+        """The best priority among running new jobs; strictly worse new jobs are
+        held for a while and do not preempt (see the class docstring). None when
+        nothing holds."""
         if not self.backend.pause_bg_during_chat:
             return None
         running = [job.priority for job in self._running if not job.resuming]
@@ -439,68 +431,13 @@ class BackendScheduler:
             "bg_paused": self.bg_paused(),
         }
 
-    def _background_due(self, job: Job, now: float) -> bool:
-        """Apply the existing p5 wait threshold and FIFO prompt policy."""
-        foreground_running = sum(running.priority < self.levels[-1]
-                                 for running in self._running)
-        background_running = sum(running.priority == self.levels[-1]
-                                 for running in self._running)
-        return should_admit_background(
-            total_slots=self.backend.limit,
-            foreground_running=foreground_running,
-            background_running=background_running,
-            # Disabling the pause opts out of waiting, not of the new
-            # headroom and one-lower-priority invariants.
-            wait_seconds=(float("inf") if not self.backend.pause_bg_during_chat
-                          else max(0.0, now - job.queued_at)),
-            prompt_chars=prompt_char_count(job.body),
-            max_tokens=request_max_tokens(job.body),
-            wait_base_seconds=self.backend.bg_wait_base_seconds,
-            short_wait_seconds=self.backend.bg_short_wait_seconds,
-            short_prompt_chars=self.backend.short_prompt_chars,
-            short_max_tokens=self.backend.short_max_tokens)
-
-    def _pick_queue(self, queue: deque[Job]) -> Job | None:
-        """Remove a queue head only when the general admission rules allow it."""
-        if not queue or not self._can_admit(queue[0]):
-            return None
-        return queue.popleft()
-
-    def _pick_background(self, now: float) -> Job | None:
-        """Pick the oldest eligible new lowest-level request, if one is due."""
-        queue = self._q[self.levels[-1]]
-        if not queue or not self._can_admit(queue[0]):
-            return None
-        if self._background_due(queue[0], now):
-            return queue.popleft()
-        return None
-
     def _pick(self) -> Job | None:
-        # Strict priority order, with `_resume` directly below the top queue.
-        # The pause gate cuts the scan at the best running level. Every
-        # candidate, including a resumed segment, passes the general rules.
-        gate = self._pause_floor()
-        for level in self.levels[:-1]:
-            if gate is not None and level > gate:
-                break
-            if self._q[level]:
-                return self._pick_queue(self._q[level])
-            if level == self.floor and self._resume:
-                return self._pick_queue(self._resume)
-        # With one exposed level there is no foreground lane: preserve the
-        # original queue-before-resume order instead of skipping both queues.
-        if self.floor == self.levels[-1]:
-            if self._q[self.levels[-1]]:
-                return self._pick_queue(self._q[self.levels[-1]])
-            if self._resume:
-                return self._pick_queue(self._resume)
+        """Take the next job in line if it may run now. Nobody overtakes it."""
+        queue = self._next_queue()
+        if queue is None or not self._can_admit(queue[0]):
             return None
-        foreground = any(job.priority < self.levels[-1]
-                         for job in self._running)
-        if foreground:
-            # A waiting foreground queue or resume retains priority over p5,
-            # including when the pause gate prevents that queue from running.
-            if self._resume or any(self._q[level] for level in self.levels[:-1]):
+        if queue is not self._resume:
+            head = queue[0]
+            if time.monotonic() - head.queued_at < self._hold(head):
                 return None
-            return self._pick_background(time.monotonic())
-        return self._pick_queue(self._q[self.levels[-1]])
+        return queue.popleft()

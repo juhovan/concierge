@@ -96,14 +96,9 @@ backends:
     base_url: http://abyss:8082/v1   # /models, /chat/completions, /completions,
                                      # /strata/cancel are appended
     limit: 1                         # concurrent upstream requests
-    # General admission: p1 may use every slot. Other priorities leave one
-    # slot free when limit > 1, and at most one lower-priority job may run
-    # beside a better-priority job (including resumed jobs).
-    # Dynamic admission for new requests at the lowest exposed priority adds
-    # the existing wait policy on top: long prompts wait
-    # bg_wait_base_seconds * 2 ** (foreground_running - 1); short prompts use
-    # bg_short_wait_seconds. A zero short-prompt threshold is immediate when
-    # the general admission rules permit it.
+    # Who runs when: docs/scheduling.md. A new request waits this long before
+    # it joins a running one of a better priority, doubled for each further
+    # one; short requests have their own wait.
     bg_wait_base_seconds: 30
     bg_short_wait_seconds: 0
     short_prompt_chars: 256          # classify by prompt text length
@@ -111,11 +106,7 @@ backends:
     cancel: strata_cancel            # none | strata_cancel
     resume: true                     # re-send after preemption (needs strata_cancel)
     preempt: true                    # false keeps running jobs untouched
-    pause_bg_during_chat: true       # holds new submissions below the best
-                                     # running non-resumed priority. Resumes
-                                     # retain queue priority but still obey
-                                     # reserve and one-lower admission. false
-                                     # bypasses the p5 wait threshold only.
+    pause_bg_during_chat: true       # false turns that wait off
     completions: false               # serve legacy /v1/completions for this backend
     # request_usage: true            # ask for token usage on streams whose client did
                                      # not. For engines that send none unasked (vLLM);
