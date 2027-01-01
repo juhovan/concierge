@@ -11,9 +11,9 @@ priorities, and one queue per exposed level (1 is the best, 5 the worst).
 
 The queues are served strictly by level, first in first out within a level.
 Nobody overtakes: if the next job in line may not run yet, everything behind it
-waits too, a later short request included. Resumed segments (see
-[Preemption and resume](#preemption-and-resume)) come directly after level 1,
-because their client has already seen part of the answer.
+waits too, a later short request included. Within a level,
+resumed segments (see [Preemption and resume](#preemption-and-resume)) come
+first, because their client has already seen part of the answer.
 
 ## Occupancy
 
