@@ -516,6 +516,44 @@ def _sse_headers() -> dict:
     }
 
 
+def _limit_output(body: dict, limit: int | None) -> tuple[dict, bool]:
+    """`body` with its output limit lowered to `limit`, and whether the client
+    had left it open. Engines read 0 and negative values as "no limit"."""
+    if limit is None:
+        return body, False
+    limited = dict(body)
+    was_open = True
+    for key in ("max_tokens", "max_completion_tokens"):
+        asked = body.get(key)
+        if isinstance(asked, (int, float)) and asked > 0:
+            was_open = False
+            limited[key] = min(asked, limit)
+        elif asked is not None and isinstance(asked, (int, float)):
+            limited[key] = limit
+    if was_open:
+        limited["max_tokens"] = limit
+    return limited, was_open
+
+
+async def _post_upstream(job: Job, session: ClientSession, suffix: str, body: dict,
+                         headers: dict) -> aiohttp.ClientResponse:
+    """Send a completion request with the output limit applied.
+
+    An engine may refuse a limit that does not fit beside a long prompt. If the
+    client asked for none, the request goes out again without it: the room left
+    in the context is then smaller than the limit, and ends the answer sooner.
+    """
+    backend = job.backend
+    timeout = ClientTimeout(total=None, sock_connect=backend.connect_timeout,
+                            sock_read=backend.read_timeout)
+    limited, was_open = _limit_output(body, job.output_limit)
+    resp = await session.post(backend.url(suffix), json=limited, headers=headers, timeout=timeout)
+    if resp.status == 400 and was_open:
+        resp.release()
+        resp = await session.post(backend.url(suffix), json=body, headers=headers, timeout=timeout)
+    return resp
+
+
 async def _cancel_job(job: Job, session: ClientSession) -> None:
     """POST the abyss cancel for a strata_resume job. A no-op without a job id."""
     if not job.jid:
@@ -672,15 +710,11 @@ async def _run_segment(job: Job, session: ClientSession, streamer: Streamer | No
             messages.append(job.accum.assistant_message())
         body["messages"] = messages
 
-    timeout = ClientTimeout(total=None, sock_connect=backend.connect_timeout, sock_read=backend.read_timeout)
     watcher: asyncio.Task | None = None
     try:
-        async def post():
-            return await session.post(backend.url("/chat/completions"), json=body,
-                                      headers=_upstream_headers(job), timeout=timeout)
-
+        post = _post_upstream(job, session, "/chat/completions", body, _upstream_headers(job))
         # An engine may send its headers only after it has read the prompt.
-        async with await _with_heartbeats(job, streamer, post()) as resp:
+        async with await _with_heartbeats(job, streamer, post) as resp:
             if resp.status != 200:
                 text = await resp.text()
                 await _fail(job, streamer, resp.status, _upstream_message(text, resp.status))
@@ -1113,6 +1147,7 @@ async def handle_chat(request: web.Request) -> web.Response:
     counters: dict[str, int] = request.app["counters"]
     job.submitted_at = time.monotonic()  # the wall/run/wait clocks start here
     job.disconnected = _disconnected(request)
+    job.output_limit = config.output_limit(model, backend)
     _count_accepted(request.app, job, schedulers[backend.name])
     request["accepted"] = True
     scheduler = schedulers[backend.name]
@@ -1181,6 +1216,7 @@ async def handle_completions(request: web.Request) -> web.Response:
     counters: dict[str, int] = request.app["counters"]
     job.submitted_at = time.monotonic()  # the wall/run/wait clocks start here
     job.disconnected = _disconnected(request)
+    job.output_limit = config.output_limit(model, backend)
     _count_accepted(request.app, job, schedulers[backend.name])
     request["accepted"] = True
     scheduler = schedulers[backend.name]
@@ -1209,9 +1245,7 @@ async def handle_completions(request: web.Request) -> web.Response:
         # this request's generation (run_s); the segment end is accounted in
         # the finally below.
         job.record_generate(time.monotonic())
-        timeout = ClientTimeout(total=None, sock_connect=backend.connect_timeout, sock_read=backend.read_timeout)
-        async with session.post(backend.url("/completions"), json=upstream_body,
-                                headers=headers, timeout=timeout) as resp:
+        async with await _post_upstream(job, session, "/completions", upstream_body, headers) as resp:
             if resp.status == 200:
                 outcome = "finished_ok"
             else:

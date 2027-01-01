@@ -48,7 +48,7 @@ aliases:
 - An alias target is `<backend>/<model>`. The backend part is validated at
   config load (it can never route); the model part is **not** checked against
   the engine's `/v1/models`.
-- An alias mapping may also carry the capability metadata clients read per row in `/v1/models`: `reasoning: true` plus `levels` (allowed effort names, `low|medium|high|xhigh|max`), `default_level` (must be one of `levels`), `accepts_none`, `reasoning_required`, `input_modalities` (`text`, `image`), `pricing` (`{input, output}`, USD per token) and `max_tokens`. Each is emitted only when set — `supported_reasoning_levels` (with `"none"` first when `accepts_none`), `default_reasoning_level`, `reasoning_required`, `input_modalities`, `pricing` (mapped to OpenRouter's `prompt`/`completion` per-token keys for cost display), `max_tokens` — so clients can derive the right effort ladder, context window, modalities, cost display and output cap without per-client overrides. `accepts_none` and `reasoning_required` require `levels` (they only matter alongside a ladder).
+- An alias mapping may also carry the capability metadata clients read per row in `/v1/models`: `reasoning: true` plus `levels` (allowed effort names, `low|medium|high|xhigh|max`), `default_level` (must be one of `levels`), `accepts_none`, `reasoning_required`, `input_modalities` (`text`, `image`), `pricing` (`{input, output}`, USD per token) and `max_tokens`. Each is emitted only when set — `supported_reasoning_levels` (with `"none"` first when `accepts_none`), `default_reasoning_level`, `reasoning_required`, `input_modalities`, `pricing` (mapped to OpenRouter's `prompt`/`completion` per-token keys for cost display), `max_tokens` (also enforced, see "Output limit") — so clients can derive the right effort ladder, context window, modalities, cost display and output cap without per-client overrides. `accepts_none` and `reasoning_required` require `levels` (they only matter alongside a ladder).
 - **Resolution order:** an exact alias hit always resolves to its
   backend+model, with the usual preemption rules of that backend. The
   client keeps its own name everywhere (`response.model`, streamed chunks).
@@ -110,6 +110,7 @@ excludes `config.yml` so it can never bake into the image.
 | `backends[].short_prompt_chars` | Prompt text length at or below which a request is short (default 256 characters) |
 | `backends[].short_max_tokens` | Requested output length at or below which a request is short (default 256 tokens) |
 | `backends[].completions` | Serve legacy `/v1/completions` for this backend |
+| `backends[].max_output_tokens` | The most output tokens one request may ask for (default: no limit); see "Output limit" |
 | `backends[].request_usage` | Default `false`. Ask the engine for token usage on a stream even when the client did not, and keep the extra chunk from the client. Set it for engines that report no usage unasked (vLLM), or those streams are missing from the token metrics. Leave it off for Abyss and Basalt: they put usage on the finish chunk anyway, and Basalt moves it off that chunk when asked. Non-streaming requests always ask |
 | `backends[].connect_timeout` / `read_timeout` / `heartbeat_seconds` | Per-backend overrides (defaults 10, 1800, 10; global defaults also accepted at top level) |
 
@@ -154,6 +155,22 @@ the landing page.
 
 Without `api_keys`, the shared `chat_api_key` token guards the plain paths
 at its identity's default priority (1).
+
+## Output limit
+
+A model that gets stuck can write until its context window is full. Set
+`max_output_tokens` on a backend, or `max_tokens` on an alias, to stop that; if
+both are set, the lower one counts.
+
+Concierge lowers the request's `max_tokens` / `max_completion_tokens` to the
+limit, and adds `max_tokens` when the client sent no limit, or `0` or `-1`,
+which engines read as "no limit". The engine then ends the answer with
+`finish_reason: length`. Reasoning counts as output, so leave room for it.
+
+Some engines answer 400 when prompt and limit together exceed the context. If
+the client had set no limit itself, concierge repeats the request without one;
+the answer then ends where the context does. A resumed answer gets the limit
+anew for the rest of it.
 
 ## Client disconnects
 

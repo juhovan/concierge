@@ -72,6 +72,8 @@ class Backend:
     short_max_tokens: int = DEFAULT_SHORT_MAX_TOKENS
     # Ask for token usage on streams whose client did not (see app._run_segment).
     request_usage: bool = False
+    # Most output tokens one request may ask for; None is no limit.
+    max_output_tokens: int | None = None
 
     @property
     def can_cancel(self) -> bool:
@@ -153,6 +155,14 @@ class Config:
         if "/" not in model and self.aliases:
             return None
         return self.backend_for(model)
+
+    def output_limit(self, model: str, backend: Backend) -> int | None:
+        """The output token limit for a request to `model`, as the client named
+        it: the lower of the alias's `max_tokens` and the backend's
+        `max_output_tokens`, or None."""
+        limits = (self.alias_reasoning.get(model, {}).get("max_tokens"),
+                  backend.max_output_tokens)
+        return min((limit for limit in limits if limit is not None), default=None)
 
     def alias_names(self) -> str:
         """Available alias ids, for error messages."""
@@ -240,6 +250,8 @@ def _backend(raw: dict, defaults: dict) -> Backend:
         short_max_tokens=_positive_int(raw, "short_max_tokens",
                                        defaults["short_max_tokens"]),
         request_usage=_flag(raw, "request_usage", False),
+        max_output_tokens=(None if raw.get("max_output_tokens") is None
+                           else _positive_int(raw, "max_output_tokens", 1)),
     )
 
 
