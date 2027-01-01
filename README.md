@@ -157,10 +157,13 @@ at its identity's default priority (1).
 
 ## Client disconnects
 
-- A streaming job: the upstream connection is closed, which cancels the
-  engine.
-- If a cancelable job id exists, the router also `POST`s the cancel endpoint
-  before giving up; without an id there is nothing to cancel.
+Concierge notices a client that left when it writes to it, and otherwise within
+`heartbeat_seconds`, streaming or not.
+
+- A waiting request leaves the queue.
+- A running request's upstream connection is closed, which stops the engine. On
+  a `strata_cancel` backend concierge also calls the cancel endpoint, if the
+  engine has sent a job id by then.
 
 ## Landing page and stats
 

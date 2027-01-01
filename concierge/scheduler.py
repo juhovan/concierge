@@ -15,6 +15,7 @@ import asyncio
 import time
 import uuid
 from collections import deque
+from collections.abc import Callable
 
 from .admission import can_admit_priority, hold_seconds, prompt_length_class
 from .config import DEFAULT_PRIORITIES, Backend
@@ -69,6 +70,8 @@ class Job:
         self.abandoned = False
         self.failed_sent = False
         self.error: tuple[int, object] | None = None
+        # Whether the client's connection is gone; the handler sets it.
+        self.disconnected: Callable[[], bool] = lambda: False
         self.hide_usage = False  # concierge, not the client, asked for stream usage
         # Per-request session-stats counters: how many times this request was
         # preempted mid-answer and resumed after it (segment counts; the
@@ -243,6 +246,17 @@ class BackendScheduler:
             else:
                 self._q[job.priority].append(job)
             self._cond.notify_all()
+
+    async def withdraw(self, job: Job) -> bool:
+        """Take a job whose client left out of its queue. False when it is not
+        queued (any more): it may just have been given a slot."""
+        async with self._cond:
+            for queue in (self._resume, *self._q.values()):
+                if job in queue:
+                    queue.remove(job)
+                    self._cond.notify_all()  # the next in line may be eligible
+                    return True
+        return False
 
     async def release(self, job: Job) -> None:
         async with self._cond:

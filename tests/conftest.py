@@ -47,6 +47,7 @@ class FakeUpstream:
         self.produced = asyncio.Event()
         self.gate = asyncio.Event()
         self.models_hits = 0
+        self.dropped = 0
         self.basalt_discovery = False
         self._next = 0
 
@@ -156,7 +157,7 @@ class FakeUpstream:
                 await self._send(resp, self._chunk(jid, model, finish=finish))
                 await resp.write(b"data: [DONE]\n\n")
         except (ConnectionError, asyncio.CancelledError):
-            pass
+            self.dropped += 1
         finally:
             try:
                 await resp.write_eof()
@@ -169,7 +170,11 @@ class FakeUpstream:
         self.requests.append({"body": body, "headers": dict(request.headers)})
         delay = body.get("x_test_delay")
         if isinstance(delay, (int, float)) and delay > 0:
-            await asyncio.sleep(delay)
+            try:
+                await asyncio.sleep(delay)
+            except asyncio.CancelledError:
+                self.dropped += 1  # the router closed the connection
+                raise
         answer = {"object": "text_completion",
                   "choices": [{"index": 0, "text": "done", "finish_reason": "stop"}]}
         usage = body.get("usage")
@@ -196,6 +201,18 @@ class FakeUpstream:
             "model": model,
             "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
         }
+
+
+class RouterServer(TestServer):
+    """Concierge as `web.run_app` serves it. aiohttp's own test server cancels
+    the handler when the client disconnects; production does not, so a test
+    would pass for a reason that does not exist there."""
+
+    __test__ = False
+
+    async def _make_runner(self, **kwargs) -> web.AppRunner:
+        kwargs["handler_cancellation"] = False
+        return web.AppRunner(self.app, **kwargs)
 
 
 def make_backend(base_url: str, **overrides) -> Backend:
@@ -249,7 +266,7 @@ class Rig:
         base_url = f"http://127.0.0.1:{self.upstream.port}/v1"
         backend = make_backend(base_url, **backend_overrides)
         self.config = make_config(backend, **(config_overrides or {}))
-        self.router = TestServer(await create_app(self.config))
+        self.router = RouterServer(await create_app(self.config))
         await self.router.start_server()
         self.client = TestClient(self.router)
 
