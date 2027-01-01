@@ -47,6 +47,7 @@ import json
 import logging
 import re
 import time
+from collections.abc import Callable, Coroutine
 
 import aiohttp
 from aiohttp import ClientSession, ClientTimeout, TCPConnector, web
@@ -591,16 +592,44 @@ async def _handle_event(job: Job, event: str | None, payload: bytes | None, stre
     await streamer.chunk(out)
 
 
+async def _heartbeat(job: Job, streamer: Streamer | None) -> None:
+    """Runs every `heartbeat_seconds` of silence. Raises ClientGone when the
+    client has left: nothing else tells for a non-streaming client, because
+    aiohttp does not cancel the handler of a closed connection."""
+    if job.disconnected():
+        raise ClientGone
+    if streamer is not None:
+        await streamer.comment("keep-alive")
+
+
 async def _wait_admitted(job: Job, streamer: Streamer | None) -> None:
+    """Wait for a slot. A job whose client leaves is taken out of the queue
+    and comes back `abandoned`."""
     while not job.admit.is_set():
         try:
             await asyncio.wait_for(job.admit.wait(), job.backend.heartbeat_seconds)
         except asyncio.TimeoutError:
-            if streamer is not None and not job.abandoned:
-                try:
-                    await streamer.comment("keep-alive")
-                except ClientGone:
-                    job.abandoned = True
+            try:
+                await _heartbeat(job, streamer)
+            except ClientGone:
+                job.abandoned = True
+                if await job.scheduler.withdraw(job):
+                    return
+
+
+async def _with_heartbeats(job: Job, streamer: Streamer | None, work: Coroutine):
+    """Await `work`; cancel it and raise ClientGone when the client leaves."""
+    task = asyncio.ensure_future(work)
+    try:
+        while True:
+            done, _ = await asyncio.wait({task}, timeout=job.backend.heartbeat_seconds)
+            if done:
+                return task.result()
+            await _heartbeat(job, streamer)
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.wait({task})
 
 
 async def _run_segment(job: Job, session: ClientSession, streamer: Streamer | None) -> None:
@@ -639,8 +668,12 @@ async def _run_segment(job: Job, session: ClientSession, streamer: Streamer | No
     timeout = ClientTimeout(total=None, sock_connect=backend.connect_timeout, sock_read=backend.read_timeout)
     watcher: asyncio.Task | None = None
     try:
-        async with session.post(backend.url("/chat/completions"), json=body,
-                                headers=_upstream_headers(job), timeout=timeout) as resp:
+        async def post():
+            return await session.post(backend.url("/chat/completions"), json=body,
+                                      headers=_upstream_headers(job), timeout=timeout)
+
+        # An engine may send its headers only after it has read the prompt.
+        async with await _with_heartbeats(job, streamer, post()) as resp:
             if resp.status != 200:
                 text = await resp.text()
                 await _fail(job, streamer, resp.status, _upstream_message(text, resp.status))
@@ -652,15 +685,12 @@ async def _run_segment(job: Job, session: ClientSession, streamer: Streamer | No
                     job.preempted = True
                     job.preempt_count += 1  # this request lost its slot mid-answer
                     break
+                if job.disconnected():
+                    raise ClientGone
                 try:
                     data = await asyncio.wait_for(resp.content.read(65536), timeout=backend.heartbeat_seconds)
                 except asyncio.TimeoutError:
-                    if streamer is not None and not job.abandoned:
-                        try:
-                            await streamer.comment("keep-alive")
-                        except ClientGone:
-                            job.abandoned = True
-                            break
+                    await _heartbeat(job, streamer)
                     continue
                 if not data:
                     # The watcher may have cancelled upstream while this read was
@@ -674,15 +704,13 @@ async def _run_segment(job: Job, session: ClientSession, streamer: Streamer | No
                         job.preempted = True
                         job.preempt_count += 1
                         break
-                    try:
-                        await _handle_event(job, event, payload, streamer)
-                    except ClientGone:
-                        job.abandoned = True
-                        break
-                if job.preempted or job.abandoned:
+                    await _handle_event(job, event, payload, streamer)
+                if job.preempted:
                     break
                 if job.segment_finished and job.saw_done:
                     break
+    except ClientGone:
+        job.abandoned = True
     except asyncio.TimeoutError:
         if not job.abandoned:
             await _fail(job, streamer, 502, f"upstream {backend.name} timed out")
@@ -699,7 +727,7 @@ async def _run_segment(job: Job, session: ClientSession, streamer: Streamer | No
                 watcher.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await watcher
-        if job.abandoned and job.jid:
+        if job.abandoned and job.jid and backend.can_cancel:
             await _cancel_job(job, session)
 
 
@@ -1044,6 +1072,12 @@ def _unknown_model_error(config: Config, model: str) -> web.Response:
     )
 
 
+def _disconnected(request: web.Request) -> Callable[[], bool]:
+    def check() -> bool:
+        return request.transport is None or request.transport.is_closing()
+    return check
+
+
 async def handle_chat(request: web.Request) -> web.Response:
     config: Config = request.app["config"]
     session: ClientSession = request.app["session"]
@@ -1076,6 +1110,7 @@ async def handle_chat(request: web.Request) -> web.Response:
     )
     counters: dict[str, int] = request.app["counters"]
     job.submitted_at = time.monotonic()  # the wall/run/wait clocks start here
+    job.disconnected = _disconnected(request)
     _count_accepted(request.app, job, schedulers[backend.name])
     request["accepted"] = True
     scheduler = schedulers[backend.name]
@@ -1143,20 +1178,23 @@ async def handle_completions(request: web.Request) -> web.Response:
     )
     counters: dict[str, int] = request.app["counters"]
     job.submitted_at = time.monotonic()  # the wall/run/wait clocks start here
+    job.disconnected = _disconnected(request)
     _count_accepted(request.app, job, schedulers[backend.name])
     request["accepted"] = True
     scheduler = schedulers[backend.name]
     job.queued_at = job.submitted_at
     job.record_requeue()  # every submit queues: the wait clock starts here
     await scheduler.submit(job)
-    await job.admit.wait()
+    await _wait_admitted(job, None)
     job.record_admit(time.monotonic())  # the wait just ended: account it
     # No preempt/resume path here, so one job is at most one upstream attempt:
     # outcome defaults to upstream failure (a raised connect/read error is one),
     # flips on the upstream status, and to abandoned when a stream write proves
     # the client left.
     outcome = "failed_upstream"
-    try:
+
+    async def forward() -> web.StreamResponse:
+        nonlocal outcome
         upstream_body = dict(body)
         upstream_body["model"] = upstream_model
         headers = _upstream_headers(job)
@@ -1175,24 +1213,30 @@ async def handle_completions(request: web.Request) -> web.Response:
                 outcome = "finished_ok"
             else:
                 job.error = (resp.status, "")
-            if not client_stream:
-                # Best-effort token accounting for the JSON answer: the legacy
-                # endpoint forwards it raw, so only a parseable body with
-                # usage contributes; a stream is passed through untouched.
-                _read_upstream_answer(job, await resp.text())
             if client_stream:
                 response = web.StreamResponse(status=resp.status, headers=_sse_headers())
                 await response.prepare(request)
-                try:
-                    async for data in resp.content.iter_any():
+                async for data in resp.content.iter_any():
+                    try:
                         await response.write(data)
-                except ConnectionError:
-                    outcome = "abandoned_client"
+                    except ConnectionError as exc:
+                        raise ClientGone from exc
                 await response.write_eof()
                 return response
             data = await resp.read()
+            # Best-effort token accounting: the answer is forwarded raw, so
+            # only a parseable body with usage contributes.
+            _read_upstream_answer(job, data)
             return web.Response(status=resp.status, body=data,
                                 content_type=resp.content_type or "application/json")
+
+    try:
+        if job.abandoned:
+            raise ClientGone
+        return await _with_heartbeats(job, None, forward())
+    except ClientGone:
+        outcome = "abandoned_client"
+        return web.Response(status=499)  # nobody is there to read it
     finally:
         counters[outcome] += 1
         await scheduler.release(job)
@@ -1202,7 +1246,7 @@ async def handle_completions(request: web.Request) -> web.Response:
         _record_finished(request.app, job, _LEGACY_OUTCOME[outcome])
 
 
-def _read_upstream_answer(job: Job, text: str) -> None:
+def _read_upstream_answer(job: Job, text: bytes) -> None:
     """Keep a non-streaming upstream answer's `usage` and finish reason on the
     job. Best-effort: a body that is not JSON (or has no usage) adds nothing."""
     try:
