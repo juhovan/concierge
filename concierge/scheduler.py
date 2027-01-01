@@ -156,11 +156,11 @@ class Job:
 class BackendScheduler:
     """Admits jobs to one backend.
 
-    Order: strictly by priority level (lowest number first), with the resumed
-    queue sitting directly below the top queue: a resumed segment continues an
-    answer the client has already seen part of, so — exactly like the old
-    chat > resume > bg order — it keeps flowing at a high priority instead of
-    queueing with new submissions. `limit` counts slots across all levels.
+    Order: strictly by priority level (lowest number first), and within a level
+    resumed segments before new jobs, because their client has already seen
+    part of the answer. A resumed segment must never come before the job that
+    preempted it: it would take the slot back and be preempted again, forever.
+    `limit` counts slots across all levels.
 
     Every admission below p1 must leave one slot free when the backend limit
     permits; p1 can use every slot. If any running job has a better priority,
@@ -192,7 +192,7 @@ class BackendScheduler:
         self._cond = asyncio.Condition()
         self._running: list[Job] = []
         self._q: dict[int, deque[Job]] = {level: deque() for level in self.levels}
-        self._resume: deque[Job] = deque()
+        self._resume: dict[int, deque[Job]] = {level: deque() for level in self.levels}
         self._task: asyncio.Task | None = None
         self.preemptions = 0  # preempt.set() triggers; the landing page counter
         self._occupancy_at = time.monotonic()
@@ -238,7 +238,7 @@ class BackendScheduler:
                 job.queued_at = time.monotonic()
                 job.record_requeue()
             if job.resuming:
-                self._resume.append(job)
+                self._resume[job.priority].append(job)
             else:
                 self._q[job.priority].append(job)
             self._cond.notify_all()
@@ -247,7 +247,7 @@ class BackendScheduler:
         """Take a job whose client left out of its queue. False when it is not
         queued (any more): it may just have been given a slot."""
         async with self._cond:
-            for queue in (self._resume, *self._q.values()):
+            for queue in (*self._resume.values(), *self._q.values()):
                 if job in queue:
                     queue.remove(job)
                     self._cond.notify_all()  # the next in line may be eligible
@@ -308,13 +308,12 @@ class BackendScheduler:
                     pass
 
     def _next_queue(self) -> deque[Job] | None:
-        """The queue whose head is next in line: strictly by level, with the
-        resumed segments directly below the top level."""
+        """The queue whose head is next in line: strictly by level, and within
+        a level the resumed segments first."""
         for level in self.levels:
-            if self._q[level]:
-                return self._q[level]
-            if level == self.floor and self._resume:
-                return self._resume
+            for queue in (self._resume[level], self._q[level]):
+                if queue:
+                    return queue
         return None
 
     def _hold(self, job: Job) -> float:
@@ -338,7 +337,7 @@ class BackendScheduler:
     def _wake_at(self) -> float | None:
         """When the next job in line stops being held, if that is all it waits for."""
         queue = self._next_queue()
-        if queue is None or queue is self._resume or not self._can_admit(queue[0]):
+        if queue is None or queue[0].resuming or not self._can_admit(queue[0]):
             return None
         hold = self._hold(queue[0])
         return queue[0].queued_at + hold if hold > 0 else None
@@ -429,7 +428,7 @@ class BackendScheduler:
             ],
             # The resume queue is not a priority level: it is the preempt/resume
             # seam, and it keeps its own counter exactly as the landing page had.
-            "queues": {"resume": len(self._resume)},
+            "queues": {"resume": sum(map(len, self._resume.values()))},
             "by_priority": by_priority,
             "by_key": by_key,
             "by_user_agent": by_user_agent,
@@ -442,8 +441,8 @@ class BackendScheduler:
         queue = self._next_queue()
         if queue is None or not self._can_admit(queue[0]):
             return None
-        if queue is not self._resume:
-            head = queue[0]
+        head = queue[0]
+        if not head.resuming:
             if time.monotonic() - head.queued_at < self._hold(head):
                 return None
         return queue.popleft()

@@ -223,7 +223,7 @@ def test_a_preempted_job_is_requeued_not_admitted_on_resume():
             await asyncio.sleep(0.02)
 
             # Queued behind the chat, not admitted beside it.
-            assert list(scheduler._resume) == [bg]
+            assert list(scheduler._resume[5]) == [bg]
             assert not bg.admit.is_set()
             assert bg not in scheduler._running
 
@@ -658,10 +658,10 @@ def test_resumed_p5_cannot_consume_reserved_slot():
     scheduler = BackendScheduler(backend)
     scheduler._running = [job("bg", backend, priority=5) for _ in range(3)]
     resumed = job("bg", backend, priority=5, resuming=True)
-    scheduler._resume.append(resumed)
+    scheduler._resume[5].append(resumed)
 
     assert scheduler._pick() is None
-    assert list(scheduler._resume) == [resumed]
+    assert list(scheduler._resume[5]) == [resumed]
 
 
 def test_preemption_is_skipped_when_reserve_would_still_block():

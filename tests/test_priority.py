@@ -607,3 +607,29 @@ def test_p5_path_registers_for_resume_and_splices_like_bg(rig):
             await r.close()
 
     run(scenario())
+
+
+@pytest.mark.parametrize("better,worse", ((1, 5), (2, 3), (3, 5)))
+def test_preemption_between_any_two_levels_ends(rig, better, worse):
+    """The preempted segment used to go back in line before the job that
+    preempted it, unless that was level 1, and the two looped forever."""
+    async def scenario():
+        r = rig()
+        await r.start()
+        try:
+            def send(level, **extra):
+                return asyncio.create_task(r.client.post(
+                    "/v1/chat/completions", json=chat_body(stream=True, **extra),
+                    headers=auth(CHAT_KEY, **{"X-Priority": str(level)}), timeout=15))
+
+            low = send(worse, x_test_mode="stall")
+            await asyncio.wait_for(r.fake.produced.wait(), 5)
+            high = send(better, x_test_delay=0.1)
+            texts = [await (await asyncio.wait_for(task, 5)).text() for task in (high, low)]
+            assert all(text.count("data: [DONE]") == 1 for text in texts)
+            assert len(r.fake.requests) == 3  # low, high, the rest of low
+            assert r.router.app["schedulers"]["abyss"].preemptions == 1
+        finally:
+            await r.close()
+
+    run(scenario())
