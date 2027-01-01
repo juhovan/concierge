@@ -29,9 +29,7 @@ ENDPOINTS = [
 # (label, counter key — identical in app["counters"] and /stats "requests")
 # `finished_ok` / `failed_upstream` / `abandoned_client` count per CLIENT
 # REQUEST, not per upstream segment: a preempted-then-resumed job is two
-# upstream calls but exactly one finish. The legacy per-lane accepted
-# counters (`LEGACY_ACCEPT_KEYS`) keep counting and ride `/stats` unchanged;
-# the page shows only their sum.
+# upstream calls but exactly one finish.
 COUNTERS = [
     ("Completions finished ok", "finished_ok"),
     ("Completions failed upstream", "failed_upstream"),
@@ -39,8 +37,7 @@ COUNTERS = [
     ("Preemptions triggered", "preemptions"),
     ("Resumptions started", "resumptions"),
 ]
-LEGACY_ACCEPT_KEYS: tuple[str, ...] = ("accepted_chat", "accepted_bg")
-COUNTER_KEYS: tuple[str, ...] = LEGACY_ACCEPT_KEYS + tuple(key for _, key in COUNTERS)
+COUNTER_KEYS: tuple[str, ...] = ("accepted",) + tuple(key for _, key in COUNTERS)
 
 _STYLE = """
 :root{color-scheme:light dark;--bg:#fbfbfa;--fg:#1b1b1b;--mut:#6a6a6a;--line:#d9d9d4;
@@ -99,7 +96,6 @@ _SCRIPT = """
         if (!s) return;
         put("uptime", up(s.uptime_seconds));
         for (var k in s.requests) put("c-" + k.replace(/_/g, "-"), s.requests[k]);
-        put("c-accepted", (s.requests.accepted_chat || 0) + (s.requests.accepted_bg || 0));
         s.backends.forEach(function (b, i) {
           put("b" + i + "-running", b.running.length + " / " + b.limit);
           put("b" + i + "-resume", b.queues.resume);
@@ -157,7 +153,6 @@ _SCRIPT = """
             tr.appendChild(cell(e.wait_s));
             tr.appendChild(cell(e.run_s));
             tr.appendChild(cell(e.tokens_per_s));
-            tr.appendChild(cell(e.est_saved_s));
             tr.appendChild(cell(Object.keys(e.flows || {}).length));
             ses.appendChild(tr);
           });
@@ -434,10 +429,7 @@ def _traffic(by_ua: dict[str, dict]) -> str:
 
 
 def _requests(counters: dict[str, int], uptime_seconds: float) -> str:
-    # The page shows one accepted total; the per-lane legacy counters behind
-    # it keep counting and ride /stats unchanged.
-    accepted = sum(counters.get(key, 0) for key in LEGACY_ACCEPT_KEYS)
-    items = (f'<li>Accepted requests: <b id="c-accepted">{accepted}</b></li>'
+    items = (f'<li>Accepted requests: <b id="c-accepted">{counters.get("accepted", 0)}</b></li>'
              + "".join(
                  f'<li>{_e(label)}: <b id="c-{key.replace("_", "-")}">{counters.get(key, 0)}</b></li>'
                  for label, key in COUNTERS))
@@ -470,7 +462,7 @@ def _sessions(sessions: dict[str, dict], limit: int = 10) -> str:
     Session/flow ids are attacker-controlled header labels, so rows are
     control-flattened and escaped like every other cell; the JS refresh
     rebuilds them from /stats. The numbers are lifetime sums per session —
-    see the README for the metric definitions and the est_saved_s caveat."""
+    see the README for the metric definitions."""
     if not sessions:
         return ('<p class="mut">No session stats yet: they appear when a client '
                 'sends <code>X-Session-Id</code> (or the Claude Code '
@@ -483,19 +475,17 @@ def _sessions(sessions: dict[str, dict], limit: int = 10) -> str:
         f'<td class="num">{entry.get("wait_s", 0)}</td>'
         f'<td class="num">{entry.get("run_s", 0)}</td>'
         f'<td class="num">{entry.get("tokens_per_s", 0)}</td>'
-        f'<td class="num">{entry.get("est_saved_s", 0)}</td>'
         f'<td class="num">{len(entry.get("flows") or {})}</td></tr>'
         for session_id, entry in list(sessions.items())[:limit])
     return ('<table id="sessions"><tr><th>Session</th><th>Requests</th>'
             "<th>Tokens</th><th>Wait s</th><th>Run s</th><th>Tokens/s</th>"
-            "<th>Est. saved s</th><th>Flows</th></tr>"
+            "<th>Flows</th></tr>"
             f'<tbody id="sessions-body">{rows}</tbody></table>'
             '<p class="mut">Per-session usage from the <code>X-Session-Id</code> / '
             '<code>X-Claude-Code-Session-Id</code> and <code>X-Flow-Id</code> '
             'headers (truncated, one line, display-only labels): requests, summed '
-            'upstream tokens, admission wait, generation time, completion '
-            'throughput, and the rough est_saved_s lane estimate (see README — '
-            'an estimate, not a measurement). Flow-level detail is in '
+            'upstream tokens, admission wait, generation time and completion '
+            'throughput. Flow-level detail is in '
             '<code>/stats</code>.</p>')
 
 

@@ -59,7 +59,7 @@ def test_priority_headroom_and_lower_priority_matrix():
 
 
 def make_job(backend, body=None):
-    return Job(lane="bg", backend=backend, body=body or {"messages": [{"content": "x"*1000}]},
+    return Job(backend=backend, body=body or {"messages": [{"content": "x"*1000}]},
                model="m", upstream_model="m", session_header=None, priority=5)
 
 

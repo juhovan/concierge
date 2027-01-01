@@ -124,7 +124,8 @@ first match:
    first).
 2. **The `/p<N>/…` path prefix** — the same endpoint paths under a level
    prefix select that level. Only the exposed levels are routed, so an
-   unexposed prefix 404s.
+   unexposed prefix 404s. `/bg/…` is the old name of the worst exposed level
+   and still works; use `/p5/…` instead.
 3. **The key's default** — a named key's configured `priority`, else the
    implicit shared identity's default.
 
@@ -220,8 +221,7 @@ The page shows:
   never consulted for auth or priority; the key remains the only identity.
 - **Traffic by session**: the ten most recently active `X-Session-Id`
   sessions with their request counts, summed tokens, admission wait,
-  generation time, completion throughput and the rough `est_saved_s`
-  lane estimate (see below); flow-level detail lives in `/stats`. Requests
+  generation time and completion throughput; flow-level detail lives in `/stats`. Requests
   without a session id stay in the global counters only.
 - live counters — accepted requests, finished ok / failed upstream / abandoned
   client, preemptions triggered, resumptions started — plus uptime (the
@@ -231,14 +231,14 @@ The page shows:
 Everything is rendered server-side, so the page works with JavaScript
 disabled; a small inline script then refreshes the numbers from `/stats`
 every ~5 s. `/stats` answers
-`{version, uptime_seconds, requests: {accepted_chat, accepted_bg (legacy,
-the old two-lane spelling), accepted_p1..accepted_p5, finished_ok,
+`{version, uptime_seconds, requests: {accepted,
+accepted_p1..accepted_p5, finished_ok,
 failed_upstream, abandoned_client, preemptions, resumptions}, by_priority:
 {"<level>": {in_flight, queued}}, by_key: {name: {in_flight, queued,
 accepted, user_agent, client_id}}, by_user_agent: {"<user-agent>": {in_flight,
 queued, accepted}}, sessions: {"<session-id>": {…session metrics…, flows:
 {"<flow-id>": {…same metrics…}}}}, backends: [{name, base_url, limit, cancel,
-resume, preempt, pause_bg_during_chat, completions, running: [{model, lane,
+resume, preempt, pause_bg_during_chat, completions, running: [{model,
 priority, key, preempted, resuming, started}], queues: {resume},
 by_priority: {…}, by_key: {…}, bg_paused}], aliases: {…}}`.
 `version` comes from `concierge.__version__`.
@@ -271,21 +271,11 @@ engine reports no total), `wait_s` + `wait_count` (total admission waiting
 and how many queue waits it took, including re-queue after preemption),
 `resume_wait_s`, `run_s` (actively generating), `wall_s` (accepted →
 finished), `tokens_per_s` (`completion_tokens / run_s`, guarded against
-divide-by-zero), `priorities` (accepts per priority level), and `est_saved_s`.
+divide-by-zero), and `priorities` (accepts per priority level).
 Session rows additionally carry live `in_flight`/`queued` and the nested
 `flows` map.
 
-**`est_saved_s` is an estimate, not a measurement.** For a request that ran
-at a priority level better (lower) than its key's default, it adds
-`max(0, mean_wait[default] - actual_wait)` — the gap between the rolling mean
-admission wait of requests at the key's default level (last 50 finished
-requests per level, global across sessions: one engine, one queue) and what
-this request actually waited. It is not boosted (ran at or worse than the key
-default), did not wait, or the baseline level has no samples yet: 0 — never
-invented. Caveats: the baseline is a mean over whatever ran at that level,
-not a controlled comparison; concurrency, model and prompt size dominate
-real wait times. Treat it as a rough "the lane worked" indicator, not an SLA
-number. On the legacy `/v1/completions` endpoint `run_s`/`tokens_per_s` are
+On the legacy `/v1/completions` endpoint `run_s`/`tokens_per_s` are
 measured from the whole upstream call (the endpoint parses no deltas, so
 there is no first-token split), and its outcome is mapped onto the session
 counters from the handler's own result (ok / failed / abandoned).
@@ -436,7 +426,7 @@ the per-session stats registry (header resolution and the Claude Code
 fallback, label sanitization/truncation/escaping, per-session and per-flow
 aggregation for streaming and non-streaming requests, outcome accounting
 including failures and preemption/resume counts, the wait/run/wall and
-`tokens_per_s` math, `est_saved_s` boosted vs not and its clamping, LRU cap
+`tokens_per_s` math, LRU cap
 and TTL eviction plus the per-session flow cap, the legacy endpoint's
 timing/usage/outcome accounting, the priority-level snap recorded in
 `priorities`, the `/stats` shape), and `/metrics` (token, speed, record,

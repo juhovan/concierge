@@ -8,12 +8,10 @@ from concierge.scheduler import BackendScheduler, Job
 
 
 def job(lane: str, backend, resuming: bool = False, priority: int | None = None) -> Job:
-    # lane keeps its original meaning (chat/bg registration); priority, when
-    # not given explicitly, follows the lane the way the two-lane model did:
-    # chat = 1, bg = 5.
+    # Shorthand: "chat" is priority 1 and "bg" priority 5 unless given.
     if priority is None:
         priority = 1 if lane == "chat" else 5
-    item = Job(lane=lane, backend=backend,
+    item = Job(backend=backend,
                body={} if priority != 5 else {"messages": [{"content": "x" * 1000}]},
                model="m", upstream_model="m", session_header=None, priority=priority)
     item.resuming = resuming

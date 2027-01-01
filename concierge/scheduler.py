@@ -28,13 +28,11 @@ class Job:
     auth middleware (header > `/p<N>` path level > key default), `key_name`
     attributes it to the named API key that authenticated it."""
 
-    def __init__(self, lane: str, backend: Backend, body: dict, model: str, upstream_model: str,
+    def __init__(self, backend: Backend, body: dict, model: str, upstream_model: str,
                  session_header: str | None, priority: int = 3,
                  key_name: str | None = None,
                  user_agent: str = "", client_id: str = "",
-                 session_id: str = "", flow_id: str = "",
-                 key_priority: int = 3) -> None:
-        self.lane = lane
+                 session_id: str = "", flow_id: str = "") -> None:
         self.priority = priority
         self.key_name = key_name
         # Display-only origin tags (truncated request headers, captured in the
@@ -46,9 +44,6 @@ class Job:
         # in the global counters only.
         self.session_id = session_id
         self.flow_id = flow_id
-        # The key default before any header/path override: the baseline the
-        # session stats compare against for `est_saved_s`.
-        self.key_priority = key_priority
         self.backend = backend
         self.body = body
         self.model = model
@@ -358,11 +353,8 @@ class BackendScheduler:
         return min(running) if running else None
 
     def bg_paused(self) -> bool:
-        """The pause gate is actively holding: a running new job sits at a
-        level better than the worst exposed one, so strictly worse
-        submissions are being kept off. Named for its origin (a chat held
-        bg); with only the worst level running nothing can be held back, so
-        it reads False exactly as the two-lane page did."""
+        """Whether a running new job is better than the worst exposed level, so
+        that new jobs of a worse one would be held."""
         gate = self._pause_floor()
         return gate is not None and gate < self.levels[-1]
 
@@ -394,8 +386,7 @@ class BackendScheduler:
         remaining = [job for job in self._running if job not in victims]
         if not self._can_admit(candidate, remaining):
             return
-        # Preempt every eligible victim (least urgent first), exactly as the
-        # two-lane scheduler cancelled all running bg for a waiting chat.
+        # Preempt every eligible victim, least urgent first.
         for victim in victims:
             victim.preempt.set()
             self.preemptions += 1  # counted once per trigger, on the set() transition
@@ -431,7 +422,7 @@ class BackendScheduler:
                 tally(job, "queued")
         return {
             "running": [
-                {"model": job.model, "lane": job.lane, "priority": job.priority,
+                {"model": job.model, "priority": job.priority,
                  "key": job.key_name, "preempted": job.preempted,
                  "resuming": job.resuming, "started": job.started}
                 for job in self._running

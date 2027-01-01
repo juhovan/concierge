@@ -4,19 +4,15 @@ Priorities: every request resolves to a level 1..5 (1 = highest). First
 match wins: a well-formed `X-Priority` header (`1`..`5`) > the `/p<N>/...`
 path prefix (level N; only the exposed levels are routed, so an unknown or
 unexposed prefix is a 404, never a silent fallback) > the default priority
-of the API key that authenticated the request (named keys, or the implicit
-identities) > 3. A malformed non-empty `X-Priority` is a 400 — a client
-that set the header but got it wrong must hear about it. The deprecated
-two-lane spellings (`/bg/...` paths, the legacy `chat`/`background` header
-values, `bg_api_key`) still map to levels 1 and 5 for one release.
+of the API key that authenticated the request (named keys, or 1 for the shared
+`chat_api_key`). A malformed non-empty `X-Priority` is a 400 — a client
+that set the header but got it wrong must hear about it.
 
 Named keys (`api_keys` in the config) attribute every request to its origin:
 requests authenticated with the same shared token behind the nginx edge are
 otherwise indistinguishable, because the peer address is the proxy's. Each
 key's name shows up in `/stats` (`by_key`) and on the landing page; the key
-VALUE never appears on either. Without `api_keys`, auth keeps the original
-rule: the chat token guards the normal paths and the (deprecated) lane
-token the lane paths, and priority comes from header/path alone.
+VALUE never appears on either.
 
 Per backend there is an in-flight limit shared across levels and one queue
 per level; on a backend that can cancel (`strata_cancel`) a waiting job
@@ -53,7 +49,7 @@ import aiohttp
 from aiohttp import ClientSession, ClientTimeout, TCPConnector, web
 
 from . import __version__
-from .config import BG_IDENTITY_PRIORITY, CANCEL_STRATA, CHAT_IDENTITY_PRIORITY, MAX_PRIORITY, ApiKey, Config
+from .config import CANCEL_STRATA, CHAT_IDENTITY_PRIORITY, MAX_PRIORITY, ApiKey, Config
 from .landing import COUNTER_KEYS, render_index
 from .metrics import Metrics
 from .scheduler import BackendScheduler, Job
@@ -108,19 +104,13 @@ def _error_text(error: object) -> str:
 def _priority_header(raw: str | None) -> int | None:
     """`X-Priority` as a level, or None when the header does not decide.
 
-    Accepted: `1`..`MAX_PRIORITY`, plus the legacy lane names (`chat` -> 1,
-    `background` -> MAX_PRIORITY). Absent or blank is "no header". Anything
-    else is clearly malformed (a word that is not a lane name, a number
-    outside 1..5) and raises — the request is a 400 rather than a silently
-    different priority than the client asked for.
+    Absent or blank is "no header". Anything but `1`..`MAX_PRIORITY` raises —
+    the request is a 400 rather than a silently different priority than the
+    client asked for.
     """
-    value = (raw or "").strip().lower()
+    value = (raw or "").strip()
     if not value:
         return None
-    if value == "chat":
-        return CHAT_IDENTITY_PRIORITY
-    if value == "background":
-        return BG_IDENTITY_PRIORITY
     try:
         level = int(value)
     except ValueError:
@@ -140,18 +130,16 @@ def _same_token(presented: str, expected: str) -> bool:
 def _identity(config: Config, token: str) -> ApiKey | None:
     """The configured identity a bearer token matches, or None.
 
-    Constant-time against every candidate: named keys first, then the two
-    shared lane tokens (identities `chat`/`bg`, priorities 1 and 5 — the
-    two-lane model as the degenerate case). Never logs or echoes the token.
+    Constant-time against every candidate: named keys first, then the shared
+    token (identity `chat`). Never logs or echoes the token.
     """
     for entry in config.api_keys:
         if _same_token(token, entry.key):
             return entry
     if _same_token(token, config.chat_api_key):
         return ApiKey(name="chat", key=config.chat_api_key, priority=CHAT_IDENTITY_PRIORITY)
-    if _same_token(token, config.bg_api_key):
-        return ApiKey(name="bg", key=config.bg_api_key, priority=BG_IDENTITY_PRIORITY)
     return None
+
 
 # Display-only origin tags. `_client_label` is the capture-time sanitizer:
 # whitespace (including CR/LF, which would forge lines in logs and split the
@@ -160,6 +148,7 @@ def _identity(config: Config, token: str) -> ApiKey | None:
 # still attacker-controlled free text, so html.escape stays mandatory at
 # render — but no consumer has to repeat this part.
 _LABEL = re.compile(r"[\x00-\x20\x7f]+")
+_LEVEL_PREFIX = re.compile(r"/p([0-9]{1,9})/")
 
 
 def _client_label(raw: str | None, limit: int) -> str:
@@ -167,25 +156,18 @@ def _client_label(raw: str | None, limit: int) -> str:
     return collapsed[:limit].rstrip() if len(collapsed) > limit else collapsed
 
 
-def _path_priority(path: str) -> int | None:
-    """The priority level a `/p<N>/...` prefix names, or None for no prefix.
+def _path_priority(path: str, levels: tuple[int, ...]) -> int | None:
+    """The priority level a path prefix names, or None for no prefix.
 
-    Only the exposed levels are ever routed (see `create_app`), so a
-    well-formed prefix here is always an exposed level; `/p9/...` with levels
-    1..5 matches no route and 404s — an unexposed level never falls back
-    silently.
+    `/p<N>/` is level N. Only the exposed levels are ever routed (see
+    `create_app`): `/p9/...` with levels 1..5 matches no route and 404s — an
+    unexposed level never falls back silently. `/bg/` is the old name of the
+    worst exposed level.
     """
-    if not path.startswith("/p"):
-        return None
-    index = 2
-    while index < len(path) and path[index].isdigit():
-        index += 1
-    if index == 2 or index >= len(path) or path[index] != "/":
-        return None
-    try:
-        return int(path[2:index])
-    except ValueError:
-        return None
+    if path.startswith("/bg/"):
+        return levels[-1]
+    match = _LEVEL_PREFIX.match(path)
+    return int(match[1]) if match else None
 
 
 def make_auth_middleware(config: Config):
@@ -204,41 +186,21 @@ def make_auth_middleware(config: Config):
         identity = _identity(config, token) if token else None
         if identity is None:
             return error_response(401, "invalid api key", type_="authentication_error")
-        # Deprecated two-lane spelling, kept for one release: the lane now
-        # drives only the shared-token rule and the accepted_chat/accepted_bg
-        # counters; priority comes from the header, the path level, the key.
-        lane = "chat"
-        if path.startswith("/bg/"):
-            lane = "bg"
-        elif path.endswith("/completions") \
-                and (request.headers.get("X-Priority") or "").strip().lower() == "background":
-            lane = "bg"
-        if not config.api_keys:
-            # Full back-compat: with no named keys the token must match the
-            # lane's shared token exactly — the lane token never reaches the
-            # normal paths and the chat token never reaches the lane paths.
-            expected = config.bg_api_key if lane == "bg" else config.chat_api_key
-            if not _same_token(token, expected):
-                return error_response(401, "invalid api key", type_="authentication_error")
         try:
             # Only authenticated callers learn their header was malformed.
             header_priority = _priority_header(request.headers.get("X-Priority"))
         except ValueError as exc:
             return error_response(400, str(exc))
-        # Priority: header > path level (/p<N>/, and the legacy lane path's
-        # level) > the key's default. A path prefix's explicit intent beats a
-        # key default (that is what addressing a level means); on the plain
-        # paths the key default is the point of named keys.
-        path_priority = _path_priority(path)
-        if path_priority is None and lane == "bg":
-            path_priority = BG_IDENTITY_PRIORITY  # the legacy lane path == /p5
+        # Priority: header > path prefix > the key's default. A path prefix's
+        # explicit intent beats a key default (that is what addressing a level
+        # means); on the plain paths the key default is the point of named keys.
+        path_priority = _path_priority(path, config.priorities)
         if header_priority is not None:
             priority = header_priority
         elif path_priority is not None:
             priority = path_priority
         else:
             priority = identity.priority
-        request["lane"] = lane
         request["priority"] = priority
         request["key_name"] = identity.name
         # What tool is knocking: best-effort labels, consulted for nothing
@@ -255,9 +217,6 @@ def make_auth_middleware(config: Config):
             request.headers.get("X-Session-Id")
             or request.headers.get("X-Claude-Code-Session-Id"), 120)
         request["flow_id"] = _client_label(request.headers.get("X-Flow-Id"), 120)
-        # The key default before any header/path override: the baseline the
-        # session stats compare against for est_saved_s.
-        request["key_priority"] = identity.priority
         return await handler(request)
 
     return auth
@@ -699,7 +658,7 @@ async def _run_segment(job: Job, session: ClientSession, streamer: Streamer | No
         job.hide_usage = True
     # Resume registration keys on preemptibility — `priority > floor`, the
     # scheduler's own admission gate (see Job.preemptable) — not on the
-    # deprecated lane: every job below the best exposed level can be
+    # path: every job below the best exposed level can be
     # preempted, so it registers upstream to be resumed/spliced instead of
     # dropped when cancelled.
     if job.priority > job.priority_floor and backend.resume:
@@ -854,8 +813,7 @@ def _count_finished(counters: dict[str, int], job: Job) -> None:
 
 
 def _count_accepted(app: web.Application, job: Job, scheduler: BackendScheduler) -> None:
-    """Accepted = passed validation and routing. Per lane (unchanged keys),
-    per priority level (`accepted_p<n>` for the exposed levels), per key
+    """Accepted = passed validation and routing. In total, per priority level (`accepted_p<n>` for the exposed levels), per key
     name and per (truncated) User-Agent — the attribution counters. The
     priority recorded is the scheduler's level snap (the level the job
     actually runs at), matching the queue and stats. UA/client tags are
@@ -863,7 +821,7 @@ def _count_accepted(app: web.Application, job: Job, scheduler: BackendScheduler)
     Session/flow ids (when the client sent any) ride the bounded
     session-stats registry."""
     counters: dict[str, int] = app["counters"]
-    counters["accepted_" + job.lane] += 1
+    counters["accepted"] += 1
     level = scheduler.level_for(job.priority)
     key = f"accepted_p{level}"
     if key in counters:
@@ -1010,7 +968,7 @@ def _global_by_user_agent(app: web.Application) -> dict[str, dict[str, int]]:
 
 def _global_by_session(app: web.Application) -> dict[str, dict]:
     """The session-stats registry: per (session, flow) usage — requests,
-    tokens, wait/run time, throughput and the est_saved_s lane estimate —
+    tokens, wait/run time and throughput —
     with live in-flight/queued merged in from the scheduler snapshots.
     Sessions appear only when a client sent `X-Session-Id` or
     `X-Claude-Code-Session-Id`; requests without an id stay in the global
@@ -1130,7 +1088,6 @@ async def handle_chat(request: web.Request) -> web.Response:
     backend, upstream_model = resolved
     client_stream = bool(body.get("stream"))
     job = Job(
-        lane=request["lane"],
         backend=backend,
         body=body,
         model=model,
@@ -1142,7 +1099,6 @@ async def handle_chat(request: web.Request) -> web.Response:
         client_id=request["client_id"],
         session_id=request["session_id"],
         flow_id=request["flow_id"],
-        key_priority=request["key_priority"],
     )
     counters: dict[str, int] = request.app["counters"]
     job.submitted_at = time.monotonic()  # the wall/run/wait clocks start here
@@ -1199,7 +1155,6 @@ async def handle_completions(request: web.Request) -> web.Response:
                               type_="not_found_error")
     client_stream = bool(body.get("stream"))
     job = Job(
-        lane=request["lane"],
         backend=backend,
         body=body,
         model=model,
@@ -1211,7 +1166,6 @@ async def handle_completions(request: web.Request) -> web.Response:
         client_id=request["client_id"],
         session_id=request["session_id"],
         flow_id=request["flow_id"],
-        key_priority=request["key_priority"],
     )
     counters: dict[str, int] = request.app["counters"]
     job.submitted_at = time.monotonic()  # the wall/run/wait clocks start here
@@ -1355,7 +1309,7 @@ async def create_app(config: Config) -> web.Application:
         app.router.add_get(f"/p{level}/v1/models", handle_models)
         app.router.add_post(f"/p{level}/v1/chat/completions", handle_chat)
         app.router.add_post(f"/p{level}/v1/completions", handle_completions)
-    # Deprecated lane paths (identical to the worst level), one release.
+    # The old name of the worst level, for clients that still use it.
     app.router.add_get("/bg/v1/models", handle_models)
     app.router.add_post("/bg/v1/chat/completions", handle_chat)
     app.router.add_post("/bg/v1/completions", handle_completions)

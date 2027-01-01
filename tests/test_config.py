@@ -35,7 +35,6 @@ def test_defaults_and_derivations():
     assert vllm.resume is False
     assert vllm.preempt is False
     assert config.default_backend == "abyss"
-    assert config.bg_api_key == "chat"
     assert config.port == 8080
     assert abyss.pause_bg_during_chat is True
     assert vllm.pause_bg_during_chat is True
@@ -262,8 +261,6 @@ def test_priority_levels_parse_validate():
     assert parse_config(raw(priorities=[1, 3, 5])).priorities == (1, 3, 5)
     # Unsorted input is exposed sorted; the scheduler depends on that.
     assert parse_config(raw(priorities=[5, 1])).priorities == (1, 5)
-    # The two-lane model as the degenerate config.
-    assert parse_config(raw(priorities=[1, 5])).priorities == (1, 5)
 
 
 @pytest.mark.parametrize("overrides,message", [
@@ -290,7 +287,7 @@ def test_named_api_keys_parse_with_defaults():
                origins="build box + nightly summarizer"),
         ApiKey(name="laptop", key="secret-laptop", priority=3, origins=""),
     )
-    # The shared lane tokens keep working alongside named keys.
+    # The shared token keeps working alongside named keys.
     assert config.chat_api_key == "chat"
 
 
@@ -356,3 +353,10 @@ def test_per_backend_overrides():
 def test_backend_dataclass_roundtrip():
     backend = make_backend("http://x/v1")
     assert backend.can_cancel
+
+
+def test_a_leftover_bg_api_key_is_ignored_with_a_warning(caplog):
+    config = parse_config(raw(bg_api_key="old"))
+    assert not hasattr(config, "bg_api_key")
+    assert "bg_api_key is no longer used" in caplog.text
+    assert "old" not in caplog.text
