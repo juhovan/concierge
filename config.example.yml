@@ -117,6 +117,9 @@ backends:
                                      # reserve and one-lower admission. false
                                      # bypasses the p5 wait threshold only.
     completions: false               # serve legacy /v1/completions for this backend
+    # request_usage: true            # ask for token usage on streams whose client did
+                                     # not. For engines that send none unasked (vLLM);
+                                     # Abyss and Basalt send it anyway
     # api_key: null                  # sent upstream as Authorization: Bearer …
     # connect_timeout: 10
     # read_timeout: 1800

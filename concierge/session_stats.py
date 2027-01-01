@@ -75,6 +75,7 @@ class SessionStats:
         self.ttl_s = ttl_s
         self.max_flows_per_session = max_flows_per_session
         self.sessions: dict[str, dict] = {}
+        self.created = 0  # sessions ever added, for /metrics
         # Rolling admission waits of finished requests, per priority level,
         # for the est_saved_s baseline. Newest sample appended.
         self._waits: dict[int, list[float]] = {}
@@ -202,6 +203,7 @@ class SessionStats:
             session["flows"] = {}
             session["last_active"] = time.monotonic()
             self.sessions[session_id] = session
+            self.created += 1
             self._evict()
         else:
             session["last_active"] = time.monotonic()

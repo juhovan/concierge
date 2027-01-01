@@ -20,10 +20,10 @@ The app is aiohttp, single-file-per-concern, no database. Endpoints:
 
 `GET /v1/models` and `POST /v1/completions` (only on backends that set
 `completions: true`) exist in both spellings — plain and `/p<N>/…`. The
-prefix is scoped to the API paths only: `/healthz`, `/` (landing page) and
-`/stats` take no `/p<N>/` prefix. `GET /healthz` is open (no auth), and
-`GET /` plus `GET /stats` are the informational pair (see "Landing page and
-stats").
+prefix is scoped to the API paths only: `/healthz`, `/` (landing page),
+`/stats` and `/metrics` take no `/p<N>/` prefix. `GET /healthz` is open (no
+auth), `GET /` plus `GET /stats` are the informational pair (see "Landing page
+and stats"), and `GET /metrics` is for Prometheus (see "Prometheus metrics").
 
 Only the exposed levels are routed under `/p<N>/`: a request on an
 unexposed or unknown level prefix (`/p9/…` when the levels are 1..5) is a
@@ -110,7 +110,9 @@ excludes `config.yml` so it can never bake into the image.
 | `backends[].short_prompt_chars` | Prompt text length at or below which a request is short (default 256 characters) |
 | `backends[].short_max_tokens` | Requested output length at or below which a request is short (default 256 tokens) |
 | `backends[].completions` | Serve legacy `/v1/completions` for this backend |
+| `backends[].request_usage` | Default `false`. Ask the engine for token usage on a stream even when the client did not, and keep the extra chunk from the client. Set it for engines that report no usage unasked (vLLM), or those streams are missing from the token metrics. Leave it off for Abyss and Basalt: they put usage on the finish chunk anyway, and Basalt moves it off that chunk when asked. Non-streaming requests always ask |
 | `backends[].connect_timeout` / `read_timeout` / `heartbeat_seconds` | Per-backend overrides (defaults 10, 1800, 10; global defaults also accepted at top level) |
+
 ## Priorities
 
 Every request resolves to one level from 1 (highest) to `MAX_PRIORITY` = 5,
@@ -419,10 +421,70 @@ finished at the same moments as their session), so one session id with
 unique flow ids cannot grow the map without limit. Stats are process-local
 and reset with the container.
 
-**Auth:** `/` and `/stats` sit behind the same bearer middleware as `/v1/*` —
+**Auth:** `/`, `/stats` and `/metrics` sit behind the same bearer middleware as `/v1/*` —
 only `/healthz` stays open. The nginx site injects concierge's own token for
 browsers, so the page just works at `https://llm.24-7.fi/`, while direct
 container-port access without a token returns 401.
+
+## Prometheus metrics
+
+`GET /metrics` serves usage and speed per model in the Prometheus text format,
+behind the same bearer token as `/stats`. `/stats` shows the present and resets
+with the container; these series are for keeping, so that a whole year can be
+summed up later.
+
+| Metric (`concierge_` prefix) | Labels | What it tells |
+|---|---|---|
+| `requests_total` | request labels, `outcome` | Requests: `ok`, `failed` (upstream), `abandoned` (client left) |
+| `prompt_tokens_total`, `cached_prompt_tokens_total`, `completion_tokens_total`, `reasoning_tokens_total` | request labels | Tokens as the engine reported them. Prompt tokens include cached ones |
+| `decode_seconds_total` | `backend`, `model` | First to last output token. `completion_tokens_total / decode_seconds_total` is the mean speed of one request |
+| `uncounted_segments_total` | `backend`, `model`, `cause` | Generations missing from the token counters because no usage arrived |
+| `finish_reasons_total` | `backend`, `model`, `reason` | `length` means an answer hit its limit |
+| `tool_calls_total` | `backend`, `model`, `tool` | Which tools the models call |
+| `upstream_errors_total`, `rejected_requests_total` | `status` (and `backend`) | Failed upstream / turned away before reaching a backend |
+| `queue_wait_seconds` | `backend`, `priority` | Histogram: waiting for a slot |
+| `time_to_first_token_seconds` | `backend`, `model`, `priority` | Histogram: what the user waited, queueing included |
+| `prefill_seconds`, `request_duration_seconds`, `request_prompt_tokens`, `request_completion_tokens`, `request_output_tokens_per_second` | `backend`, `model` | Histograms per request |
+| `record_prompt_tokens`, `record_completion_tokens`, `record_output_tokens_per_second`, `record_request_duration_seconds` | `backend`, `model` | The exact highest value since the start, which a histogram cannot give |
+| `requests_running`, `requests_queued`, `slots` | `backend` (and `priority`) | Live load against the limit |
+| `busy_seconds_total`, `slot_seconds_total` | `backend` | Time with any work, and slot time used; their ratio is the mean parallelism |
+| `preemptions_total`, `resumptions_total`, `sessions_total` | `backend` on the first | Scheduling and sessions seen |
+
+The request labels are `backend`, `model`, `key`, `client` and `priority`.
+`model` is the engine's model, not the alias, so repointing an alias shows up
+as a new model. `client` is `X-Client-Id`, or else the product name from the
+`User-Agent` without its version (`omp/19.4.0` is `omp`). Generic SDK names such
+as `OpenAI` or `AsyncOpenAI` say little, so tools built on an SDK should send
+`X-Client-Id`.
+
+Client-controlled labels are bounded: 100 models, 50 clients and 200 tool
+names per process, then `other`. A model name outside the aliases is used as a
+label only after an engine has answered for it. Session and flow ids are never
+labels. Anyone who can read `/metrics` sees key, client and tool names.
+
+A year in review:
+
+```promql
+# Tokens written per model
+sum by (model) (increase(concierge_completion_tokens_total[1y]))
+# Mean speed of one request per model
+sum by (model) (increase(concierge_completion_tokens_total[1y]))
+  / sum by (model) (increase(concierge_decode_seconds_total[1y]))
+# The longest answer, exactly
+max by (model) (max_over_time(concierge_record_completion_tokens[1y]))
+# Hours with work, and the favourite tools
+increase(concierge_busy_seconds_total[1y]) / 3600
+topk(10, sum by (tool) (increase(concierge_tool_calls_total[1y])))
+```
+
+Know the limits. Only traffic through concierge is counted, not what reaches an
+engine directly. Tokens are added when a request finishes, so a long answer
+lands in one step. Tokens of preempted and abandoned generations are lost:
+`uncounted_segments_total` counts them, and after a resume `completion_tokens`
+covers the last segment only. Each request's series are created at 0 when it is
+accepted, because `increase()` cannot see a series' first value; a request that
+starts and finishes between two scrapes right after a restart can still be
+missed.
 
 ## Running locally
 
@@ -498,7 +560,9 @@ including failures and preemption/resume counts, the wait/run/wall and
 `tokens_per_s` math, `est_saved_s` boosted vs not and its clamping, LRU cap
 and TTL eviction plus the per-session flow cap, the legacy endpoint's
 timing/usage/outcome accounting, the priority-level snap recorded in
-`priorities`, the `/stats` shape).
+`priorities`, the `/stats` shape), and `/metrics` (token, speed, record,
+queue and occupancy series, label bounds, usage injection and what the client
+sees of it, preempted and failed requests, auth).
 
 Renovate is enabled by [`renovate.json`](renovate.json) (house config, same
 extends as trollaus/abyss-image): the `FROM python:3.13.18-slim` tag, the pins

@@ -23,6 +23,7 @@ ENDPOINTS = [
     ("POST", "/v1/completions", "Legacy completions; only on backends with completions: true."),
     ("GET", "/healthz", "Liveness; the only endpoint open without auth."),
     ("GET", "/stats", "Everything on this page as JSON."),
+    ("GET", "/metrics", "Usage and speed per model, for Prometheus."),
 ]
 
 # (label, counter key — identical in app["counters"] and /stats "requests")

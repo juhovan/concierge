@@ -265,7 +265,7 @@ def test_requests_without_a_session_id_stay_in_the_global_counters(rig):
 
 def test_chat_usage_chunk_folds_into_session_tokens(rig):
     """End to end: the fake emits a usage chunk, the accumulator keeps it,
-    and _count_session folds it into the registry's token counters —
+    and _record_finished folds it into the registry's token counters —
     streaming and non-streaming alike, with tokens_per_s derived from the
     measured run (the slow mode makes it measurable)."""
     usage = {"prompt_tokens": 7, "completion_tokens": 3, "total_tokens": 10}

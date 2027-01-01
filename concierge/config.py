@@ -70,6 +70,8 @@ class Backend:
     bg_short_wait_seconds: float = DEFAULT_BG_SHORT_WAIT_SECONDS
     short_prompt_chars: int = DEFAULT_SHORT_PROMPT_CHARS
     short_max_tokens: int = DEFAULT_SHORT_MAX_TOKENS
+    # Ask for token usage on streams whose client did not (see app._run_segment).
+    request_usage: bool = False
 
     @property
     def can_cancel(self) -> bool:
@@ -237,6 +239,7 @@ def _backend(raw: dict, defaults: dict) -> Backend:
                                          defaults["short_prompt_chars"]),
         short_max_tokens=_positive_int(raw, "short_max_tokens",
                                        defaults["short_max_tokens"]),
+        request_usage=_flag(raw, "request_usage", False),
     )
 
 
