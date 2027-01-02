@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 
 from conftest import make_backend, run
 
@@ -616,16 +617,16 @@ def test_limit_four_reserve_blocks_low_priority_but_allows_p1():
 
     # Both the middle-priority and lowest-priority candidates see three
     # running jobs: one of four slots must remain available for p1.
-    assert scheduler._pick() is None
+    assert scheduler._pick(time.monotonic()) is None
     scheduler._q[3].clear()
-    assert scheduler._pick() is None
+    assert scheduler._pick(time.monotonic()) is None
     assert not scheduler._can_admit(low)
     assert not scheduler._can_admit(middle)
 
     # p1 ignores the reserve and can take the fourth slot.
     foreground = job("chat", backend, priority=1)
     scheduler._q[1].append(foreground)
-    assert scheduler._pick() is foreground
+    assert scheduler._pick(time.monotonic()) is foreground
     assert scheduler._can_admit(foreground)
 
 
@@ -634,7 +635,7 @@ def test_limit_one_admission_is_not_blocked_by_reserve():
     scheduler = BackendScheduler(backend)
     background = job("bg", backend, priority=5)
     scheduler._q[5].append(background)
-    assert scheduler._pick() is background
+    assert scheduler._pick(time.monotonic()) is background
 
 
 def test_delayed_p5_still_cannot_consume_reserved_slot():
@@ -649,7 +650,7 @@ def test_delayed_p5_still_cannot_consume_reserved_slot():
     # The long-prompt wait has elapsed, but three running jobs already fill
     # all non-reserved capacity.
     assert scheduler._hold(background) < 1.0
-    assert scheduler._pick() is None
+    assert scheduler._pick(time.monotonic()) is None
     assert list(scheduler._q[5]) == [background]
 
 
@@ -660,7 +661,7 @@ def test_resumed_p5_cannot_consume_reserved_slot():
     resumed = job("bg", backend, priority=5, resuming=True)
     scheduler._resume[5].append(resumed)
 
-    assert scheduler._pick() is None
+    assert scheduler._pick(time.monotonic()) is None
     assert list(scheduler._resume[5]) == [resumed]
 
 
@@ -677,7 +678,7 @@ def test_preemption_is_skipped_when_reserve_would_still_block():
 
     # Removing only the p5 victim would leave three p2 jobs running. At limit
     # four, non-p1 admission still needs one slot below that occupancy.
-    scheduler._preempt_lower_priority()
+    scheduler._preempt_lower_priority(time.monotonic())
     assert scheduler.preemptions == 0
     assert not running[-1].preempt.is_set()
 

@@ -15,18 +15,20 @@ from .config import (DEFAULT_BG_SHORT_WAIT_SECONDS, DEFAULT_BG_WAIT_BASE_SECONDS
 
 
 def can_admit_priority(*, total_slots: int, priority: int,
-                       running_priorities: Iterable[int]) -> bool:
+                       running_priorities: Iterable[int],
+                       fill_slots: bool = False) -> bool:
     """Whether a job may take a slot under the general priority policy.
 
     Every admission below p1 leaves one slot unused when the backend has more
     than one slot. If a better-priority job is running, no more than one
     running job may be below that best running priority. p1 retains the ordinary
-    in-flight limit and ignores both restrictions.
+    in-flight limit and ignores both restrictions; with `fill_slots` every
+    priority does.
     """
     running = tuple(running_priorities)
     if len(running) >= total_slots:
         return False
-    if priority == 1:
+    if priority == 1 or fill_slots:
         return True
     reserve = int(total_slots > 1)
     if len(running) >= total_slots - reserve:

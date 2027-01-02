@@ -100,7 +100,7 @@ excludes `config.yml` so it can never bake into the image.
 | `backends[].base_url` | API root including `/v1`; `/models`, `/chat/completions`, `/completions`, `/strata/cancel` are appended |
 | `backends[].api_key` | Sent upstream as `Authorization: Bearer …`; omit for a key-less engine |
 | `backends[].host_header` | `Host` header sent upstream instead of the URL host (engines behind DNS-rebinding protection) |
-| `backends[].limit` | Concurrent upstream requests admitted to this backend, **shared across all priorities**. p1 may use all slots; other priorities leave one slot free when `limit > 1` |
+| `backends[].limit` | Concurrent upstream requests admitted to this backend, **shared across all priorities**. p1 may use all slots; other priorities leave one slot free when `limit > 1`, unless `fill_slots` is set |
 | `backends[].cancel` | `strata_cancel` enables `POST /v1/strata/cancel`; `none` is queue-only |
 | `backends[].resume` | Re-send after preemption; requires `strata_cancel` |
 | `backends[].preempt` | Defaults to `cancel == strata_cancel`; set `false` to keep running jobs untouched |
@@ -109,6 +109,9 @@ excludes `config.yml` so it can never bake into the image.
 | `backends[].bg_short_wait_seconds` | The same for a short request (default 0) |
 | `backends[].short_prompt_chars` | Prompt text length at or below which a request is short (default 256 characters) |
 | `backends[].short_max_tokens` | Requested output length at or below which a request is short (default 256 tokens) |
+| `backends[].quiet_seconds` | Default 0. How long worse work stays away after a better request ended, so that the next turn of that conversation finds the engine free ([quiet time](docs/scheduling.md#quiet-time-quiet_seconds)) |
+| `backends[].fill_slots` | Default `false`. Every priority may use every slot, beside better work too |
+| `backends[].prompt_reads_wait` | Default `false`. Worse work with a prompt to read does not start beside better work at all, instead of after `bg_wait_base_seconds` ([filling the slots](docs/scheduling.md#filling-the-slots-fill_slots-prompt_reads_wait)) |
 | `backends[].completions` | Serve legacy `/v1/completions` for this backend |
 | `backends[].max_output_tokens` | The most output tokens one request may ask for (default: no limit); see "Output limit" |
 | `backends[].request_usage` | Default `false`. Ask the engine for token usage on a stream even when the client did not, and keep the extra chunk from the client. Set it for engines that report no usage unasked (vLLM), or those streams are missing from the token metrics. Leave it off for Abyss and Basalt: they put usage on the finish chunk anyway, and Basalt moves it off that chunk when asked. Non-streaming requests always ask |
@@ -136,6 +139,8 @@ level, served strictly by level. In short:
   beside a better one.
 - A new job waits a while (30 seconds by default) before it joins a running job
   of a better priority. Short requests do not wait.
+- `quiet_seconds`, `fill_slots` and `prompt_reads_wait` change these rules for
+  a backend.
 - On an engine that can cancel, a waiting job takes the slot of worse running
   ones. Their answers continue afterwards in the same client stream.
 

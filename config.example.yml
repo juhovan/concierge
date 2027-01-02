@@ -107,6 +107,8 @@ backends:
     resume: true                     # re-send after preemption (needs strata_cancel)
     preempt: true                    # false keeps running jobs untouched
     pause_bg_during_chat: true       # false turns that wait off
+    quiet_seconds: 10                # worse work stays away this long after a better
+                                     # request ended: the next turn usually follows
     completions: false               # serve legacy /v1/completions for this backend
     # max_output_tokens: 65536       # stop runaway answers (default: no limit)
     # request_usage: true            # ask for token usage on streams whose client did
@@ -122,3 +124,8 @@ backends:
     limit: 2
     cancel: none
     # The same per-backend admission defaults apply when these keys are omitted.
+    # For an engine that is faster with every slot busy, but stops all answers
+    # while it reads a prompt:
+    # fill_slots: true               # every priority may use every slot
+    # prompt_reads_wait: true        # worse work reads no prompt beside better work
+    # short_prompt_chars: 900        # except up to this much new text
