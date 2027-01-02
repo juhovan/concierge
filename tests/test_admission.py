@@ -180,10 +180,10 @@ def test_random_schedules_keep_the_invariants():
         admitted: list[Job] = []
         pick = scheduler._pick
 
-        def checked_pick():
+        def checked_pick(now):
             waiting = [item.priority for queue in scheduler._q.values() for item in queue]
             before = [item.priority for item in scheduler._running]
-            picked = pick()
+            picked = pick(now)
             if picked is not None:
                 assert picked.priority == min(waiting)
                 assert can_admit_priority(total_slots=backend.limit, priority=picked.priority,

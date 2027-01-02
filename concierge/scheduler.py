@@ -12,13 +12,15 @@ keep their queue position, subject to the same admission rules (see `_pick`).
 from __future__ import annotations
 
 import asyncio
+import math
 import time
 import uuid
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 
 from .admission import can_admit_priority, hold_seconds, prompt_length_class
 from .config import DEFAULT_PRIORITIES, Backend
+from .prompts import Prompt, PromptMemory
 from .sse import Accumulator
 
 
@@ -63,6 +65,7 @@ class Job:
         self.saw_done = False
         self.role_skipped = False
         self.abandoned = False
+        self.prompt: Prompt | None = None  # set by the scheduler when it needs it
         self.failed_sent = False
         self.error: tuple[int, object] | None = None
         # Whether the client's connection is gone; the handler sets it.
@@ -174,6 +177,16 @@ class BackendScheduler:
     *new* jobs below what is running: jobs already generating are not stopped
     (that is the `preempt` path), and resumed segments are not held.
 
+    Two settings hold work back harder, resumed segments included. With
+    `backend.quiet_seconds`, worse work also stays away for that long after a
+    better job ended: the next turn of its conversation usually follows at
+    once, and would have to wait for the prompt read just started. With
+    `backend.prompt_reads_wait`, it does not join better work at all. On a
+    backend with several slots neither concerns a job whose prompt the engine
+    has mostly read already (see `prompts.PromptMemory`).
+
+    `backend.fill_slots` lifts the free slot and the one-lower rule.
+
     Preemption: when every slot is busy, the best level that has a waiting
     *new* job (never the resume queue — a resumed segment is continuing work,
     not competing for an engine, and the old scheduler never preempted for it)
@@ -198,6 +211,11 @@ class BackendScheduler:
         self._occupancy_at = time.monotonic()
         self._busy_s = 0.0  # time with at least one running job
         self._slot_s = 0.0  # the same, times the number of running jobs
+        self._ended: dict[int, float] = {}  # when a job of each level last ended
+        self._prompts = PromptMemory()
+        # With one slot nothing runs beside anything, and the hold is for all.
+        self._compares_prompts = backend.limit > 1 and (
+            backend.prompt_reads_wait or backend.quiet_seconds > 0)
 
     @property
     def floor(self) -> int:
@@ -230,6 +248,8 @@ class BackendScheduler:
         job.admit.clear()
         job.scheduler = self
         job.priority = self.level_for(job.priority)
+        if self._compares_prompts and job.prompt is None:
+            job.prompt = Prompt(job.body, job.upstream_model)
         async with self._cond:
             if not job._waiting:
                 # Direct scheduler users do not go through the router's wait
@@ -259,6 +279,10 @@ class BackendScheduler:
             if job in self._running:
                 self.occupancy()
                 self._running.remove(job)
+                if not job.preempted:
+                    self._ended[job.priority] = time.monotonic()
+                if job.prompt is not None and job.first_output_at is not None:
+                    self._prompts.remember(job.prompt)
             self._cond.notify_all()
 
     def occupancy(self) -> tuple[float, float]:
@@ -283,14 +307,18 @@ class BackendScheduler:
             running = self._running
         return can_admit_priority(
             total_slots=self.backend.limit, priority=job.priority,
-            running_priorities=(item.priority for item in running))
+            running_priorities=(item.priority for item in running),
+            fill_slots=self.backend.fill_slots)
 
     async def _loop(self) -> None:
         async with self._cond:
             while True:
-                self._preempt_lower_priority()
+                # One reading for the whole step: a hold that ends between two
+                # readings would neither admit its job nor set the wake-up.
+                now = time.monotonic()
+                self._preempt_lower_priority(now)
                 if len(self._running) < self.backend.limit:
-                    job = self._pick()
+                    job = self._pick(now)
                     if job is not None:
                         self.occupancy()
                         self._running.append(job)
@@ -298,7 +326,7 @@ class BackendScheduler:
                         continue
                 # A held job may become eligible without a release or a new
                 # submission. Wake exactly then; no polling tick.
-                wake_at = self._wake_at()
+                wake_at = self._wake_at(now)
                 timeout = None
                 if wake_at is not None:
                     timeout = max(0.0, wake_at - time.monotonic())
@@ -307,14 +335,17 @@ class BackendScheduler:
                 except TimeoutError:
                     pass
 
-    def _next_queue(self) -> deque[Job] | None:
-        """The queue whose head is next in line: strictly by level, and within
-        a level the resumed segments first."""
+    def _in_line(self) -> Iterator[Job]:
+        """The jobs that may be next, best first: strictly by level, and within
+        a level the resumed segments first. That is the head of the line alone,
+        which nobody overtakes. With `prompt_reads_wait` it is everybody: a job
+        held until better work ends must not keep the slots from the others."""
         for level in self.levels:
             for queue in (self._resume[level], self._q[level]):
-                if queue:
-                    return queue
-        return None
+                for job in queue:
+                    yield job
+                    if not self.backend.prompt_reads_wait:
+                        return
 
     def _hold(self, job: Job) -> float:
         """Seconds a new job has to wait in total beside the better-priority
@@ -334,13 +365,29 @@ class BackendScheduler:
                             wait_base_seconds=self.backend.bg_wait_base_seconds,
                             short_wait_seconds=self.backend.bg_short_wait_seconds)
 
-    def _wake_at(self) -> float | None:
-        """When the next job in line stops being held, if that is all it waits for."""
-        queue = self._next_queue()
-        if queue is None or queue[0].resuming or not self._can_admit(queue[0]):
-            return None
-        hold = self._hold(queue[0])
-        return queue[0].queued_at + hold if hold > 0 else None
+    def _quiet_until(self, priority: int) -> float:
+        """When the quiet time after the last better job ends."""
+        return max((ended + self.backend.quiet_seconds
+                    for level, ended in self._ended.items() if level < priority), default=0.0)
+
+    def _held_until(self, job: Job) -> float:
+        """The time.monotonic() from which the job may start, as far as better
+        work is concerned; infinity while it waits for a better job to end."""
+        backend = self.backend
+        until = 0.0
+        if job.prompt is None or self._prompts.unread_chars(job.prompt) > backend.short_prompt_chars:
+            if backend.prompt_reads_wait and any(running.priority < job.priority
+                                                 for running in self._running):
+                return math.inf
+            until = self._quiet_until(job.priority)
+        if backend.prompt_reads_wait or job.resuming:
+            return until
+        return max(until, job.queued_at + self._hold(job))
+
+    def _wake_at(self, now: float) -> float | None:
+        """When the next hold in line ends, if time alone ends one."""
+        return min((until for until in map(self._held_until, self._in_line())
+                    if now < until < math.inf), default=None)
 
     def _pause_floor(self) -> int | None:
         """The best priority among running new jobs; strictly worse new jobs are
@@ -352,10 +399,12 @@ class BackendScheduler:
         return min(running) if running else None
 
     def bg_paused(self) -> bool:
-        """Whether a running new job is better than the worst exposed level, so
-        that new jobs of a worse one would be held."""
+        """Whether a job of the worst exposed level would be held, because a
+        running new job is better or one has just ended."""
         gate = self._pause_floor()
-        return gate is not None and gate < self.levels[-1]
+        if gate is not None and gate < self.levels[-1]:
+            return True
+        return time.monotonic() < self._quiet_until(self.levels[-1])
 
     def _waiting_level(self, gate: int | None) -> int | None:
         """Best level with a waiting (new, not resumed) job that the pause
@@ -367,7 +416,7 @@ class BackendScheduler:
                 return level
         return None
 
-    def _preempt_lower_priority(self) -> None:
+    def _preempt_lower_priority(self, now: float) -> None:
         if len(self._running) < self.backend.limit:
             return
         waiting = self._waiting_level(self._pause_floor())
@@ -385,6 +434,8 @@ class BackendScheduler:
         remaining = [job for job in self._running if job not in victims]
         if not self._can_admit(candidate, remaining):
             return
+        if self._held_until(candidate) > now:
+            return  # the slot would stay empty until the candidate may start
         # Preempt every eligible victim, least urgent first.
         for victim in victims:
             victim.preempt.set()
@@ -436,13 +487,12 @@ class BackendScheduler:
             "bg_paused": self.bg_paused(),
         }
 
-    def _pick(self) -> Job | None:
-        """Take the next job in line if it may run now. Nobody overtakes it."""
-        queue = self._next_queue()
-        if queue is None or not self._can_admit(queue[0]):
-            return None
-        head = queue[0]
-        if not head.resuming:
-            if time.monotonic() - head.queued_at < self._hold(head):
+    def _pick(self, now: float) -> Job | None:
+        """Take the next job in line that may run now."""
+        for job in self._in_line():
+            if not self._can_admit(job):
                 return None
-        return queue.popleft()
+            if self._held_until(job) <= now:
+                (self._resume if job.resuming else self._q)[job.priority].remove(job)
+                return job
+        return None

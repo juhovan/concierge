@@ -75,6 +75,14 @@ class Backend:
     request_usage: bool = False
     # Most output tokens one request may ask for; None is no limit.
     max_output_tokens: int | None = None
+    # How long worse work stays away after a better request ended, because the
+    # next turn of the same conversation usually follows at once.
+    quiet_seconds: float = 0.0
+    # Every priority may use every slot, beside better work too.
+    fill_slots: bool = False
+    # Worse work with a prompt to read does not start beside better work at all
+    # (instead of after `bg_wait_base_seconds`).
+    prompt_reads_wait: bool = False
 
     @property
     def can_cancel(self) -> bool:
@@ -252,6 +260,9 @@ def _backend(raw: dict, defaults: dict) -> Backend:
         request_usage=_flag(raw, "request_usage", False),
         max_output_tokens=(None if raw.get("max_output_tokens") is None
                            else _positive_int(raw, "max_output_tokens", 1)),
+        quiet_seconds=_number(raw, "quiet_seconds", 0),
+        fill_slots=_flag(raw, "fill_slots", False),
+        prompt_reads_wait=_flag(raw, "prompt_reads_wait", False),
     )
 
 

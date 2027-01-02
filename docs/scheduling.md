@@ -11,7 +11,8 @@ priorities, and one queue per exposed level (1 is the best, 5 the worst).
 
 The queues are served strictly by level, first in first out within a level.
 Nobody overtakes: if the next job in line may not run yet, everything behind it
-waits too, a later short request included. Within a level,
+waits too, a later short request included (except with
+[`prompt_reads_wait`](#filling-the-slots-fill_slots-prompt_reads_wait)). Within a level,
 resumed segments (see [Preemption and resume](#preemption-and-resume)) come
 first, because their client has already seen part of the answer.
 
@@ -58,6 +59,46 @@ occupancy rules stay.
 
 There is no polling: the scheduler wakes when a job arrives, finishes or
 produces its first output, and exactly when a hold ends.
+
+## Quiet time (`quiet_seconds`)
+
+An agent sends its next turn a moment after the last one ended. Worse work that
+starts in that gap makes the turn wait: an engine may notice a cancel only when
+it has read the whole prompt. On Abyss one 71,000-token background prompt cost
+the chat 15 seconds a turn and never got further itself (2027-01-02: 30 of 33
+attempts ended without a token).
+
+With `quiet_seconds` above 0, worse work stays away for that long after a better
+request ended, resumed segments included. Every better request starts the time
+again. A preempted segment does not start it. Work of the same or a better
+priority never waits.
+
+Choose it longer than the usual gap between turns and not much longer than the
+prompt read it avoids. On a backend with several slots, a request with little to
+read (see below) does not wait.
+
+## Filling the slots (`fill_slots`, `prompt_reads_wait`)
+
+For engines that answer several requests faster together than one after another,
+but stop all answers while they read a prompt.
+
+- `fill_slots: true`: every level may use every slot, beside better work too.
+  A level 1 request that finds all slots taken by worse work waits for the first
+  one to end, unless the engine can cancel.
+- `prompt_reads_wait: true`: a worse request with a prompt to read does not
+  start while a better one runs, however long that takes. This replaces the
+  hold. Requests behind a held one may pass it, and it keeps its place.
+
+A request has little to read when at most `short_prompt_chars` characters are
+new to the engine. Concierge cannot see the engine's cache, so it remembers the
+last 16 conversations it sent and compares message by message; the answer to the
+last turn counts as read. An edited history, other tools or a picture count as a
+full read. `short_max_tokens` plays no part here: a small answer does not make a
+long prompt cheap.
+
+While better work never pauses for `quiet_seconds`, a held request waits all
+that time. Streaming clients get keep-alives; a non-streaming client may run
+into its own timeout.
 
 ## Preemption and resume
 
